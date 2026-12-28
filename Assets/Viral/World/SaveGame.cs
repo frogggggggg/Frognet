@@ -1,38 +1,27 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Text;
 using UnityEngine;
 using UnityEngine.SceneManagement;
+using Object = UnityEngine.Object;
 
 /// <summary>
-/// Save slots for the session, as JSON in persistentDataPath/Saves/slotN.json: the game as it was.
-/// - Player: pose, velocity, what it stands on (Organism's IWorldState), stores, head ring, genes + the loaded one.
-/// - World: WorldStreamer.Capture (every visited sector's contents as they are now, with each object's IWorldStates:
-///   chunks' yield, cells' insides, alarm / converted (CellSignal), tendrils, creatures' footing; the seed for the rest;
-///   the vessel's clock, alerts and frame).
-/// - Hand-placed scene objects (Rigidbodies, Surfaces, IWorldStates outside the streamed world): pose, velocity, states.
-/// - Antibodies (ImmuneSystem: state, prey, slot, grip), ropes (VirusRope: shape, anchors, held, settings, blood /
-///   seal), the command board (groups, links, chains).
-/// Cross references (a rope's anchor, an antibody's prey, a group's members) go by SaveRef, resolved once what they
-/// point at is back, so the load runs in order: player out of trouble, world, scene objects, player state, antibodies,
-/// ropes, board, cameras.
-///
-/// Not kept: things on their way out (a cell bursting, a virus being swallowed: gone), white cells' hunt (they look
-/// round again), a gene's effect still waiting on its delay, an extraction or injection in progress, the camera's
-/// angle, UI. A hand-placed object destroyed since the scene loaded can't come back. Add a component's state by
-/// implementing IWorldState on it; a manager's by a Capture / Restore pair called here.
+/// Save slots, JSON in persistentDataPath/Saves/slotN.json: the player (pose, velocity, IWorldStates, stores, ring,
+/// genes), the world (WorldStreamer.Capture), hand-placed scene objects, antibodies, ropes, the command board. Cross
+/// references go by SaveRef, resolved once their target is back, hence the load order: player out of trouble, world,
+/// scene objects, player state, antibodies, ropes, board, cameras. New state: IWorldState on the component, or a
+/// manager's Capture / Restore pair called here.
 /// </summary>
 public static class SaveGame
 {
     public const int Slots = 3;
-    const int Version = 2;
 
     [Serializable]
     class SaveFile
     {
-        public int version = Version;
-        public string scene;
-        public string savedAt;
+        public int version = 2;
+        public string scene, savedAt;
         public PlayerData player = new PlayerData();
         public WorldStreamer.WorldSave world;
         public List<SceneObject> sceneObjects;
@@ -44,9 +33,8 @@ public static class SaveGame
     [Serializable]
     class PlayerData
     {
-        public Vector3 position;
+        public Vector3 position, velocity;
         public Quaternion rotation = Quaternion.identity;
-        public Vector3 velocity;
         public List<string> stateKeys, states;
         public List<StoreSlot> slots = new List<StoreSlot>();
         public List<VirusInventory.Mount> ring = new List<VirusInventory.Mount>();
@@ -54,10 +42,11 @@ public static class SaveGame
         public int selected = -1;
     }
 
+    // A hand-placed object (SaveRef "s:...") that has a Rigidbody, a Surface or an IWorldState.
     [Serializable]
     class SceneObject
     {
-        public string at; // SaveRef "s:..."
+        public string at;
         public Vector3 position, scale, velocity, spin;
         public Quaternion rotation = Quaternion.identity;
         public List<string> stateKeys, states;
@@ -66,16 +55,12 @@ public static class SaveGame
     public static string Folder => Path.Combine(Application.persistentDataPath, "Saves");
     public static string PathOf(int slot) => Path.Combine(Folder, $"slot{slot + 1}.json");
     public static bool Exists(int slot) => File.Exists(PathOf(slot));
-
     /// <summary>"2026-09-25  14:02" for a used slot, "EMPTY" for a free one.</summary>
-    public static string Describe(int slot) =>
-        Exists(slot) ? File.GetLastWriteTime(PathOf(slot)).ToString("yyyy-MM-dd  HH:mm") : "EMPTY";
-
-    static VirusMovement Player() => UnityEngine.Object.FindAnyObjectByType<VirusMovement>();
+    public static string Describe(int slot) => Exists(slot) ? File.GetLastWriteTime(PathOf(slot)).ToString("yyyy-MM-dd  HH:mm") : "EMPTY";
 
     public static bool Save(int slot, out string message)
     {
-        VirusMovement player = Player();
+        VirusMovement player = VirusMovement.Local;
         if (!player) { message = "NO PLAYER"; return false; }
         Organism o = player.Organism;
         if (WhiteBloodCells.Captured(o)) { message = "CAN'T SAVE WHILE BEING DIGESTED"; return false; }
@@ -95,9 +80,8 @@ public static class SaveGame
         p.rotation = o.transform.rotation;
         if (o.Rb && !o.Rb.isKinematic) p.velocity = o.Rb.linearVelocity;
         WorldStates.Capture(o.gameObject, ref p.stateKeys, ref p.states);
-        VirusInventory inv = player.Inventory;
-        p.slots.AddRange(inv.Slots);
-        p.ring.AddRange(inv.ring);
+        p.slots.AddRange(player.Inventory.Slots);
+        p.ring.AddRange(player.Inventory.ring);
         Genome genome = Genome.Of(player);
         p.genes.AddRange(genome.genes);
         p.selected = genome.Selected;
@@ -131,11 +115,10 @@ public static class SaveGame
             message = "LOAD FAILED: " + e.Message.ToUpperInvariant();
             return false;
         }
-        if (file == null || file.player == null) { message = "SAVE IS DAMAGED"; return false; }
+        if (file?.player == null) { message = "SAVE IS DAMAGED"; return false; }
         if (file.scene != SceneManager.GetActiveScene().name) { message = $"SAVE IS FROM {file.scene.ToUpperInvariant()}"; return false; }
-        VirusMovement player = Player();
+        VirusMovement player = VirusMovement.Local;
         if (!player) { message = "NO PLAYER"; return false; }
-
         Organism o = player.Organism;
         PlayerData p = file.player;
 
@@ -143,13 +126,7 @@ public static class SaveGame
         WhiteBloodCells.Free(o, p.position);
         if (o.grounded.surface.Attached) o.grounded.surface.Detach(Vector3.zero);
         if (player.rope) player.rope.ClearAllRopes();
-
-        o.transform.SetPositionAndRotation(p.position, p.rotation);
-        if (o.Rb)
-        {
-            o.Rb.position = p.position;
-            o.Rb.rotation = p.rotation;
-        }
+        Place(o.transform, p.position, p.rotation);
         o.Halt();
         if (o.Rb && !o.Rb.isKinematic) o.Rb.linearVelocity = p.velocity;
         Physics.SyncTransforms();
@@ -168,41 +145,44 @@ public static class SaveGame
 
         ImmuneSystem.Restore(file.immune);
         if (player.rope && file.ropes != null) player.rope.Restore(file.ropes);
-        CommandBoard.Restore(file.board); // an older save has none: the old plan pointed into the old world
-
-        foreach (UniversalCamera cam in UnityEngine.Object.FindObjectsByType<UniversalCamera>(FindObjectsSortMode.None)) cam.Teleport();
+        CommandBoard.Restore(file.board);
+        foreach (UniversalCamera cam in Object.FindObjectsByType<UniversalCamera>(FindObjectsSortMode.None)) cam.Teleport();
         message = $"LOADED SLOT {slot + 1}";
         return true;
     }
 
+    // Transform and its Rigidbody (if any) together.
+    static void Place(Transform t, Vector3 position, Quaternion rotation)
+    {
+        t.SetPositionAndRotation(position, rotation);
+        if (!t.TryGetComponent(out Rigidbody rb)) return;
+        rb.position = position;
+        rb.rotation = rotation;
+    }
+
     // ---------------- hand-placed scene objects ----------------
 
-    static readonly List<GameObject> s_found = new List<GameObject>();
-    static readonly HashSet<GameObject> s_seen = new HashSet<GameObject>();
-
-    // What a save keeps of the scene's own objects: anything with a Rigidbody, a Surface or an IWorldState that isn't
-    // streamed, the player, or an antibody (those are saved on their own). One per Rigidbody / Surface owner.
+    // The scene's own objects a save keeps: anything with a Rigidbody, a Surface or an IWorldState that isn't
+    // streamed, the player or an antibody (saved on their own); one per Rigidbody / Surface owner.
     static List<GameObject> SceneOwners()
     {
-        s_found.Clear();
-        s_seen.Clear();
+        var found = new List<GameObject>();
+        var seen = new HashSet<GameObject>();
         Scene scene = SceneManager.GetActiveScene();
         void Consider(Component c)
         {
             GameObject go = c.gameObject;
-            if (go.scene != scene || s_seen.Contains(go)) return;
-            if (go.GetComponentInParent<WorldEntity>(true) || go.GetComponentInParent<VirusMovement>(true) ||
-                go.GetComponentInParent<Antibody>(true)) return;
-            s_seen.Add(go);
-            s_found.Add(go);
+            if (go.scene != scene || !seen.Add(go)) return;
+            if (go.GetComponentInParent<Surface>(true) is Surface ws && ws.isVesselWall) return;
+            if (!go.GetComponentInParent<WorldEntity>(true) && !go.GetComponentInParent<VirusMovement>(true) && !go.GetComponentInParent<Antibody>(true))
+                found.Add(go);
         }
-        foreach (Rigidbody rb in UnityEngine.Object.FindObjectsByType<Rigidbody>(FindObjectsSortMode.None)) Consider(rb);
-        foreach (Surface s in UnityEngine.Object.FindObjectsByType<Surface>(FindObjectsSortMode.None))
-            Consider(s.GetComponentInParent<Rigidbody>() is Rigidbody rb && rb ? rb : s);
-        foreach (MonoBehaviour m in UnityEngine.Object.FindObjectsByType<MonoBehaviour>(FindObjectsSortMode.None))
+        foreach (Rigidbody rb in Object.FindObjectsByType<Rigidbody>(FindObjectsSortMode.None)) Consider(rb);
+        foreach (Surface s in Object.FindObjectsByType<Surface>(FindObjectsSortMode.None))
+            if (!s.isVesselWall) Consider(s.GetComponentInParent<Rigidbody>() is Rigidbody rb && rb ? rb : s);
+        foreach (MonoBehaviour m in Object.FindObjectsByType<MonoBehaviour>(FindObjectsSortMode.None))
             if (m is IWorldState && !m.GetComponentInParent<Rigidbody>() && !m.GetComponent<Surface>()) Consider(m);
-        s_seen.Clear();
-        return s_found;
+        return found;
     }
 
     static List<SceneObject> CaptureScene()
@@ -210,14 +190,13 @@ public static class SaveGame
         var list = new List<SceneObject>();
         foreach (GameObject go in SceneOwners())
         {
-            if (CellBurst.Bursting(go.transform)) continue; // gone in a moment
             Transform t = go.transform;
+            if (CellBurst.Bursting(t)) continue; // gone in a moment
             var s = new SceneObject { at = SaveRef.Of(t), position = t.position, rotation = t.rotation, scale = t.localScale };
             if (go.TryGetComponent(out Rigidbody rb) && !rb.isKinematic) { s.velocity = rb.linearVelocity; s.spin = rb.angularVelocity; }
             WorldStates.Capture(go, ref s.stateKeys, ref s.states);
             list.Add(s);
         }
-        s_found.Clear();
         return list;
     }
 
@@ -230,18 +209,124 @@ public static class SaveGame
             Transform t = SaveRef.Resolve(s.at);
             if (!t) continue;
             kept.Add(t.gameObject);
-            t.SetPositionAndRotation(s.position, s.rotation);
+            Place(t, s.position, s.rotation);
             if (s.scale != Vector3.zero) t.localScale = s.scale;
-            if (t.TryGetComponent(out Rigidbody rb))
-            {
-                rb.position = s.position;
-                rb.rotation = s.rotation;
-                if (!rb.isKinematic) { rb.linearVelocity = s.velocity; rb.angularVelocity = s.spin; }
-            }
+            if (t.TryGetComponent(out Rigidbody rb) && !rb.isKinematic) { rb.linearVelocity = s.velocity; rb.angularVelocity = s.spin; }
             WorldStates.Apply(t.gameObject, s.stateKeys, s.states);
         }
         foreach (GameObject go in SceneOwners())
-            if (!kept.Contains(go) && (go.GetComponent<Surface>() || go.GetComponent<Organism>())) UnityEngine.Object.Destroy(go);
-        s_found.Clear();
+            if (!kept.Contains(go) && (go.GetComponent<Surface>() || go.GetComponent<Organism>())) Object.Destroy(go);
+    }
+}
+
+/// <summary>
+/// A reference to an object that survives a save and load (or a stream out and back in), as a string: "p" the player,
+/// "e:uid" a streamed object (WorldEntity.uid), "a:i" the i-th antibody (ImmuneSystem.Antibodies, in save order),
+/// "s:path" a hand-placed scene object (names from a scene root, "#k" = k-th sibling of that name); any may carry
+/// "|path" down to a child. "" = nothing. Resolve only once the world is back (SaveGame's order).
+/// </summary>
+public static class SaveRef
+{
+    static readonly StringBuilder s_sb = new StringBuilder();                 // static-ok: scratch
+    static readonly List<GameObject> s_roots = new List<GameObject>();      // static-ok: scratch
+    static readonly List<Transform> s_siblings = new List<Transform>();     // static-ok: scratch
+
+    public static string Of(Component c) => c ? Of(c.transform) : "";
+
+    public static string Of(Transform t)
+    {
+        if (!t) return "";
+        Transform root;
+        string head;
+        WorldEntity e = t.GetComponentInParent<WorldEntity>(true);
+        VirusMovement player;
+        Antibody antibody;
+        Surface wall;
+        if (e && e.uid != 0) { root = e.transform; head = "e:" + e.uid; }
+        else if ((player = t.GetComponentInParent<VirusMovement>(true))) { root = player.transform; head = "p"; }
+        else if ((antibody = t.GetComponentInParent<Antibody>(true)))
+        {
+            int i = -1;
+            IReadOnlyList<Antibody> all = ImmuneSystem.Antibodies;
+            for (int k = 0; k < all.Count && i < 0; k++) if (all[k] == antibody) i = k;
+            if (i < 0) return "";
+            root = antibody.transform;
+            head = "a:" + i;
+        }
+        else if ((wall = t.GetComponentInParent<Surface>(true)) && wall.isVesselWall) { root = wall.transform; head = "v"; }
+        else return t.gameObject.scene.IsValid() ? "s:" + Path(null, t) : "";
+        return t == root ? head : head + "|" + Path(root, t);
+    }
+
+    public static Transform Resolve(string r)
+    {
+        if (string.IsNullOrEmpty(r)) return null;
+        int bar = r.IndexOf('|');
+        string head = bar < 0 ? r : r.Substring(0, bar);
+        Component root = null;
+        if (head == "p") root = VirusMovement.Local;
+        else if (head.StartsWith("e:") && long.TryParse(head.Substring(2), out long uid)) root = WorldStreamer.Find(uid);
+        else if (head.StartsWith("a:") && int.TryParse(head.Substring(2), out int i))
+        {
+            IReadOnlyList<Antibody> all = ImmuneSystem.Antibodies;
+            if (i >= 0 && i < all.Count) root = all[i];
+        }
+        else if (head.StartsWith("s:")) return Find(null, head.Substring(2));
+        else if (head == "v") root = Vessel.Active ? Vessel.Active.WallSurface : null;
+        else if (head.StartsWith("n:") && long.TryParse(head.Substring(2), out long nid)) root = NetIds.Find(nid); // a session player
+        if (!root) return null;
+        return bar < 0 ? root.transform : Find(root.transform, r.Substring(bar + 1));
+    }
+
+    public static T Resolve<T>(string r) where T : Component
+    {
+        Transform t = Resolve(r);
+        return t ? t.GetComponentInParent<T>() : null;
+    }
+
+    // "name#k/name#k" from 'root' (a scene root when null) down to t.
+    static string Path(Transform root, Transform t)
+    {
+        s_sb.Clear();
+        for (Transform c = t; c && c != root; c = c.parent)
+        {
+            int k = 0;
+            foreach (Transform s in Siblings(c.parent, c.gameObject.scene))
+            {
+                if (s == c) break;
+                if (s.name == c.name) k++;
+            }
+            s_sb.Insert(0, s_sb.Length > 0 ? c.name + "#" + k + "/" : c.name + "#" + k);
+        }
+        return s_sb.ToString();
+    }
+
+    // The parent's children, or the scene's roots when it's null.
+    static List<Transform> Siblings(Transform parent, Scene scene)
+    {
+        s_siblings.Clear();
+        if (parent) foreach (Transform c in parent) s_siblings.Add(c);
+        else
+        {
+            scene.GetRootGameObjects(s_roots);
+            foreach (GameObject g in s_roots) s_siblings.Add(g.transform);
+            s_roots.Clear();
+        }
+        return s_siblings;
+    }
+
+    static Transform Find(Transform at, string path)
+    {
+        foreach (string step in path.Split('/'))
+        {
+            int hash = step.LastIndexOf('#');
+            string name = hash < 0 ? step : step.Substring(0, hash);
+            int k = hash >= 0 && int.TryParse(step.Substring(hash + 1), out int n) ? n : 0;
+            Transform found = null;
+            foreach (Transform c in Siblings(at, SceneManager.GetActiveScene()))
+                if (c.name == name && k-- == 0) { found = c; break; }
+            if (!(at = found)) return null;
+        }
+        return at;
     }
 }

@@ -1,0 +1,53 @@
+// Swarm agents' per-frame cull + LOD (Swarm.cs): Cull = one thread per agent. Its pose = the last tick's start / end
+// lerped by _Alpha (as the draw does); dropped outside the frustum, under _Range.z pixels or past _Range.x metres, then
+// appended to its group's visible list (group = kind x 2 + LOD: near = the look's parts, far = its light mesh) with the
+// group's count bumped. Finalize = one thread per draw entry (a part of a look): copies its group's count into its
+// indirect arguments. The draw reads _SwarmVisible[_SwarmBase + SV_InstanceID] for the agent's index.
+#pragma kernel Cull
+#pragma kernel Finalize
+
+struct Instance { float3 prev; uint seedKind; float3 cur; uint up; };
+
+StructuredBuffer<Instance> _Swarm;
+RWStructuredBuffer<uint> _SwarmVisible; // [group * _Capacity + slot] = agent index
+RWStructuredBuffer<uint> _Counts;       // per group, zeroed by the CPU each frame
+StructuredBuffer<uint> _EntryGroup;     // per draw entry: its group
+RWStructuredBuffer<uint> _Args;         // 5 uints per draw entry (IndirectDrawIndexedArgs); [e * 5 + 1] = instances
+
+uint _Count, _Capacity, _Entries;
+float _Alpha;
+float4 _Planes[6];
+float4 _CameraPos;     // xyz, w = pixels per metre at 1 m (perspective) or per metre (orthographic)
+float4 _Range;         // x draw distance, y unused, z least pixels, w LOD pixels
+float4 _KindRadius[4]; // x = the kind's bounding radius, y = least radius in pixels it's kept at (0: culled under _Range.z)
+float _Ortho;          // 1: orthographic (pixels don't shrink with distance)
+
+[numthreads(64, 1, 1)]
+void Cull(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= _Count) return;
+    Instance a = _Swarm[i];
+    if ((a.seedKind & 4u) != 0u) return; // a free row (Swarm.DeadBit)
+    uint kind = a.seedKind & 3u;
+    float3 p = lerp(a.prev, a.cur, _Alpha);
+    float r = _KindRadius[kind].x;
+    [unroll] for (int k = 0; k < 6; k++)
+        if (dot(_Planes[k].xyz, p) + _Planes[k].w < -r) return;
+    float d = distance(p, _CameraPos.xyz);
+    if (d > _Range.x) return;
+    float pixels = r * _CameraPos.w / (_Ortho > 0.5 ? 1.0 : max(d, 1.0));
+    if (pixels < max(_Range.z - _KindRadius[kind].y * 4.0, 0.0) && _KindRadius[kind].y <= 0.0) return; // schools: never (kept at y)
+    uint group = kind * 2u + (pixels < _Range.w ? 1u : 0u);
+    uint slot;
+    InterlockedAdd(_Counts[group], 1u, slot);
+    if (slot < _Capacity) _SwarmVisible[group * _Capacity + slot] = i;
+}
+
+[numthreads(64, 1, 1)]
+void Finalize(uint3 id : SV_DispatchThreadID)
+{
+    uint e = id.x;
+    if (e >= _Entries) return;
+    _Args[e * 5u + 1u] = min(_Counts[_EntryGroup[e]], _Capacity);
+}

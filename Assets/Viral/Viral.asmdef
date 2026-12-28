@@ -1,0 +1,30 @@
+{
+    "name": "Viral",
+    "rootNamespace": "",
+    "references": [
+        "AstarPathfindingProject",
+        "Unity.InputSystem",
+        "Unity.RenderPipelines.Core.Runtime",
+        "Unity.RenderPipelines.Core.Runtime.Shared",
+        "Unity.RenderPipelines.Universal.Runtime",
+        "Unity.Burst",
+        "Unity.Collections",
+        "Unity.Mathematics",
+        "UnityEngine.UI",
+        "PurrNet.Runtime",
+        "Unity.Multiplayer.Playmode",
+        "PurrNet.Prediction",
+        "com.rlabrecque.steamworks.net",
+        "PurrNet.Steam.Runtime",
+        "PurrNetLobbySetup"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": false,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

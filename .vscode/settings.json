@@ -78,5 +78,6 @@
         "*.sln": "*.csproj",
         "*.slnx": "*.csproj"
     },
-    "dotnet.defaultSolution": "Frognet.slnx"
+    "dotnet.defaultSolution": "Frognet.slnx",
+    "claudeCodeChat.permissions.yoloMode": false
 }

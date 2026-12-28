@@ -58,6 +58,7 @@ ExportedObj/
 sysinfo.txt
 
 # Builds
+/Builds/
 *.apk
 *.aab
 *.unitypackage
@@ -73,3 +74,11 @@ crashlytics-build.properties
 # Temporary auto-generated Android Assets
 /[Aa]ssets/[Ss]treamingAssets/aa.meta
 /[Aa]ssets/[Ss]treamingAssets/aa/*
+
+# Blender backups
+*.blend1
+*.blend1.meta
+
+# Mid-play reload test probe (EditorRequests)
+/Assets/Viral/Editor/ReloadProbe.cs
+/Assets/Viral/Editor/ReloadProbe.cs.meta

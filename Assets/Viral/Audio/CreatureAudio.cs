@@ -1,103 +1,29 @@
 using UnityEngine;
+using static Synth;
 
 /// <summary>
-/// Creature sounds: steps, landings, dashes (any creature, through the <see cref="Sfx"/> pool) and
-/// the player's flight (a loop that opens up with speed). Inside a body, so all wet and soft:
-///  - Step: a soft round "bloo", a spider walking on a slime ball: a low tone gliding down into its
-///    note with a gentle onset and a slight gel wobble, a breath of wet noise. (A click, then a
-///    thumpy squelch, both read as too sharp.) Every step of the player's and of the `voicedWalkers`
-///    nearest other creatures crawling within `nearStepRange` (whole gaits, so they keep their
-///    rhythm; random single legs from many sounded erratic). Everyone else is the crowd bed: one
-///    smooth 2D loop of soft low patter whose level follows how many creatures near the camera are
-///    actually crawling, and how fast (a scan of Organism.All every `scanInterval`). Driven by
-///    motion, not steps: after stopping, feet keep taking settling steps for a second or two, and a
-///    step-driven bed trailed off with them. Six variants, pitched by leg size and at random.
-///  - Impact (landing): a trampoline bounce: a stretchy "sproing" (pitch glides up, wobbles) and
-///    rebounds coming quicker and quieter like a ball settling. Built at ImpactTiers strengths:
-///    a harder landing picks a harder tier (lower, deeper, more and longer bounces) and plays louder.
-///  - Burst (dash): an underwater whoosh with a trail of bubbles.
-///  - Flight: gliding through water: a smooth, soft, gently swelling rush (no bubbles, no
-///    resonant gurgle: both were shrill / unpleasant; rumble under 140 Hz cut), kept in the
-///    background: quiet, and only really up near full speed (`flightCurve`).
-///
-/// Callers: SpiderLegWalker (a foot plants), the ImpactSound / BurstSound effects on Landing /
-/// Charging. Clips are synthesized once at load (assign recorded ones to replace them). Creates
-/// itself on play if the scene has none. Cost per event: a distance check (Sfx), bounded by the
-/// pool; the flight loop is one 2D source with a low-pass filter.
+/// Creature sounds (Audio/CLAUDE.md): steps (a soft "bloo" per planted foot: the player's and the <see cref="Voiced"/>
+/// nearest crawlers'; everyone else feeds the crowd bed, a 2D loop following crawling *motion* near the camera),
+/// impacts (a trampoline "sproing", <see cref="Tiers"/> strengths), the dash burst, the player's flight rush.
+/// Creates itself. Cost: a distance check per event (Sfx), a crowd scan O(creatures) every <see cref="ScanEvery"/> s.
 /// </summary>
 public class CreatureAudio : MonoBehaviour
 {
+    const float StepVolume = 0.2f, StepRange = 25f, ReferenceLeg = 1.5f, NearStepVolume = 0.5f, NearStepRange = 10f;
+    const float CrowdVolume = 0.15f, CrowdRange = 40f, FullCrowd = 8f, ScanEvery = 0.1f, CrowdFade = 0.3f;
+    const float ImpactVolume = 0.8f, ImpactRange = 45f, FullImpactSpeed = 15f, BurstVolume = 0.6f, BurstRange = 40f;
+    const float ChargedVolume = 0.4f, ChargedRange = 25f;  // a cue every dash: kept small (sounds get too present easily)
+    const float ShatterVolume = 0.55f, ShatterRange = 40f;
+    const float FlightVolume = 0.15f, FlightCurve = 1.8f, FullFlightSpeed = 25f, FlightEase = 0.25f;
+    const int Voiced = 2, Tiers = 4, Variants = 2;
+
     public static CreatureAudio Instance { get; private set; }
+    static VirusMovement s_player;
+    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+    static void ResetStatics() { Instance = null; s_player = null; }
 
-    [Header("Clips (empty: synthesized at load)")]
-    public AudioClip[] steps;
-    public AudioClip[] impacts;
-    public AudioClip burst;
-    public AudioClip flight;
-    public AudioClip crowd;
-
-    [Header("Steps")]
-    [Range(0f, 1f)] public float stepVolume = 0.2f;
-    [Min(1f), Tooltip("Metres from the camera a step can be heard.")] public float stepRange = 25f;
-    [Tooltip("Leg length (SpiderLegWalker footDistance) that plays at the clips' own pitch; longer legs are lower.")]
-    public float referenceLeg = 1.5f;
-
-    [Header("Crowd")]
-    [Range(0, 8), Tooltip("How many of the nearest other crawling creatures get their own steps.")]
-    public int voicedWalkers = 2;
-    [Range(0f, 1f), Tooltip("Their steps' volume, relative to Step Volume.")]
-    public float nearStepVolume = 0.5f;
-    [Min(0f), Tooltip("Metres from the camera within which another creature's steps may be voiced.")]
-    public float nearStepRange = 10f;
-    [Range(0f, 1f)] public float crowdVolume = 0.15f;
-    [Min(1f), Tooltip("Crawling creatures within this many metres of the camera feed the crowd bed (nearer count more).")]
-    public float crowdRange = 40f;
-    [Min(0.1f), Tooltip("Weighted crawlers (1 = one at full speed right at the camera) at which the bed is fully up.")]
-    public float fullCrowd = 8f;
-    [Min(0.02f), Tooltip("Seconds between scans of the crowd (O(creatures) each).")]
-    public float scanInterval = 0.1f;
-    [Min(0.01f), Tooltip("Seconds for the crowd bed to fade out once they stop.")]
-    public float crowdFade = 0.3f;
-
-    [Header("Landing")]
-    [Range(0f, 1f)] public float impactVolume = 0.8f;
-    [Min(1f)] public float impactRange = 45f;
-    [Min(0.1f), Tooltip("Landing speed (m/s) that plays at full volume.")] public float fullImpactSpeed = 15f;
-
-    [Header("Dash")]
-    [Range(0f, 1f)] public float burstVolume = 0.6f;
-    [Min(1f)] public float burstRange = 40f;
-
-    [Header("Flight (player)")]
-    [Range(0f, 1f)] public float flightVolume = 0.15f;
-    [Min(1f), Tooltip("Higher keeps it out of the way at cruising speed and only brings it up near full speed.")]
-    public float flightCurve = 1.8f;
-    [Min(0.1f), Tooltip("Speed (m/s) at which the flight sound is fully open.")] public float fullFlightSpeed = 25f;
-    [Min(0.01f), Tooltip("Seconds to ease the loop toward the current speed.")] public float flightEase = 0.25f;
-
-    static AudioClip[] s_steps;
-    static AudioClip[][] s_impacts; // [strength tier][variant]
-    const int ImpactTiers = 4, ImpactVariants = 2;
-    static AudioClip s_burst, s_flight, s_crowd;
-
-    AudioSource _flight, _crowd;
-    float _crowdTarget, _crowdLevel, _nextScan;
-    readonly Organism[] _voiced = new Organism[8];
-    readonly float[] _voicedDistance = new float[8];
-    AudioLowPassFilter _flightFilter;
-    Organism _player;
-    float _open;
-
-    AudioClip[] Steps => steps != null && steps.Length > 0 ? steps : s_steps;
-
-    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
-    static void Bootstrap()
-    {
-        if (FindAnyObjectByType<CreatureAudio>()) return;
-        new GameObject("Creature Audio").AddComponent<CreatureAudio>();
-    }
-
-    /// <summary>The player: the VirusMovement without a VirusAI.</summary>
+    /// <summary>The player: the VirusMovement without a VirusAI (cached).</summary>
+    public static VirusMovement Player => s_player ? s_player : s_player = FindPlayer();
     public static VirusMovement FindPlayer()
     {
         foreach (var m in FindObjectsByType<VirusMovement>(FindObjectsSortMode.None))
@@ -105,143 +31,167 @@ public class CreatureAudio : MonoBehaviour
         return null;
     }
 
-    void OnEnable() => Instance = this;
+    AudioClip[] _steps;
+    AudioClip[][] _impacts; // [strength tier][variant]
+    AudioClip _burst, _flightClip, _crowdClip, _charged, _shatter;
+    AudioSource _flight, _crowd;
+    AudioLowPassFilter _flightFilter;
+    readonly Organism[] _voiced = new Organism[Voiced];
+    readonly float[] _voicedDistance = new float[Voiced];
+    Organism _player;
+    float _crowdTarget, _crowdLevel, _nextScan, _open;
+
+    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
+    static void Bootstrap() => Ensure<CreatureAudio>("Creature Audio");
+
+    void OnEnable()
+    {
+        Instance = this;
+        EnsureSources();
+        if (SceneTransition.Active) EnqueueClips();
+        else Ready();
+    } // here, not Start: a script reload clears what isn't serialized
     void OnDisable() { if (Instance == this) Instance = null; }
 
-    void Start() => Ready();
-
-    void Ready()
+    void EnsureSources()
     {
-        if (s_steps == null)
-        {
-            s_steps = new AudioClip[6];
-            for (int i = 0; i < s_steps.Length; i++) s_steps[i] = Synth.Clip("Step " + i, BuildStep((uint)(i + 1)), true);
-        }
-        if (s_impacts == null)
-        {
-            s_impacts = new AudioClip[ImpactTiers][];
-            for (int t = 0; t < ImpactTiers; t++)
-            {
-                s_impacts[t] = new AudioClip[ImpactVariants];
-                for (int v = 0; v < ImpactVariants; v++)
-                    s_impacts[t][v] = Synth.Clip($"Impact {t}.{v}", BuildImpact((uint)(t * 10 + v + 11), t / (ImpactTiers - 1f)), true);
-            }
-        }
-        if (!s_burst) s_burst = Synth.Clip("Burst", BuildBurst(), true);
-        if (!s_flight) s_flight = Synth.Clip("Flight", BuildFlight());
-        if (!s_crowd) s_crowd = Synth.Clip("Crowd Patter", BuildCrowd());
-        if (!_crowd)
-        {
-            var go = new GameObject("Crowd Bed"); // own object: the flight's low-pass filter would muffle it
-            go.transform.SetParent(transform, false);
-            _crowd = go.AddComponent<AudioSource>();
-            _crowd.loop = true;
-            _crowd.playOnAwake = false;
-            _crowd.spatialBlend = 0f;
-            _crowd.volume = 0f;
-        }
+        if (!_crowd) _crowd = Source(this, "Crowd Bed", loop: true, volume: 0f); // own object: the flight's low-pass would muffle it
         if (!_flight)
         {
-            _flight = gameObject.AddComponent<AudioSource>();
-            _flight.loop = true;
-            _flight.playOnAwake = false;
-            _flight.spatialBlend = 0f;
-            _flight.volume = 0f;
+            _flight = Source(this, loop: true, volume: 0f);
             _flightFilter = gameObject.AddComponent<AudioLowPassFilter>();
         }
     }
 
-    // ---------------- events (any creature) ----------------
+    void EnqueueClips()
+    {
+        EnqueueWarmup(() => { if (this) ReadySteps(); });
+        for (int t = 0; t < Tiers; t++)
+        {
+            int tier = t;
+            EnqueueWarmup(() => { if (this) ReadyImpactTier(tier); });
+        }
+        EnqueueWarmup(() => { if (this) ReadyMisc(); });
+    }
+
+    void ReadySteps()
+    {
+        if (_steps == null || _steps.Length == 0 || !_steps[0])
+        {
+            _steps = new AudioClip[6];
+            for (int i = 0; i < _steps.Length; i++) { int idx = i; _steps[i] = Cached("Step " + idx, () => BuildStep((uint)(idx + 1)), true); }
+        }
+    }
+
+    void ReadyImpactTier(int t)
+    {
+        if (_impacts == null || _impacts.Length != Tiers) _impacts = new AudioClip[Tiers][];
+        if (_impacts[t] != null && _impacts[t].Length == Variants && _impacts[t][0]) return;
+        _impacts[t] = new AudioClip[Variants];
+        for (int v = 0; v < Variants; v++)
+        {
+            int vv = v;
+            _impacts[t][vv] = Cached($"Impact {t}.{vv}", () => BuildImpact((uint)(t * 10 + vv + 11), t / (Tiers - 1f)), true);
+        }
+    }
+
+    void ReadyMisc()
+    {
+        if (!_burst) _burst = Cached("Burst", BuildBurst, true);
+        if (!_charged) _charged = Cached("Dash Charged", BuildCharged, true);
+        if (!_shatter) _shatter = Cached("Dash Shatter", BuildShatter, true);
+        if (!_flightClip) _flightClip = Cached("Flight", BuildFlight);
+        if (!_crowdClip) _crowdClip = Cached("Crowd Patter", BuildCrowd);
+    }
+
+    void Ready()
+    {
+        ReadySteps();
+        for (int t = 0; t < Tiers; t++) ReadyImpactTier(t);
+        ReadyMisc();
+        EnsureSources();
+    }
 
     /// <summary>A foot planted. 'leg' = the leg's length (bigger legs sound lower); 'owner' = whose.</summary>
     public static void Step(Vector3 position, float leg, ISurfaceContact owner)
     {
         var a = Instance;
-        if (!a || a.stepVolume <= 0f) return;
-        float volume = a.stepVolume;
+        if (!a || a._steps == null || a._steps.Length == 0 || !a._steps[0]) return;
+        float volume = StepVolume;
         if (!ReferenceEquals(owner, a._player))
         {
-            if (!a.Voiced(owner)) return; // the crowd bed covers it
-            volume *= a.nearStepVolume;
+            bool voiced = false;
+            foreach (Organism v in a._voiced) voiced |= v && ReferenceEquals(owner, v);
+            if (!voiced) return; // the crowd bed covers it
+            volume *= NearStepVolume;
         }
-        AudioClip[] clips = a.Steps;
-        if (clips == null || clips.Length == 0) return;
-        float pitch = Mathf.Clamp(Mathf.Sqrt(a.referenceLeg / Mathf.Max(0.05f, leg)), 0.5f, 2f) * Random.Range(0.93f, 1.08f);
-        Sfx.Play(clips[Random.Range(0, clips.Length)], position, volume * Random.Range(0.75f, 1f), pitch, a.stepRange);
+        float pitch = Mathf.Clamp(Mathf.Sqrt(ReferenceLeg / Mathf.Max(0.05f, leg)), 0.5f, 2f) * Random.Range(0.93f, 1.08f);
+        Sfx.Play(a._steps[Random.Range(0, a._steps.Length)], position, volume * Random.Range(0.75f, 1f), pitch, StepRange);
     }
 
     /// <summary>Touched down at 'speed' m/s.</summary>
     public static void Impact(Vector3 position, float speed)
     {
         var a = Instance;
-        if (!a || a.impactVolume <= 0f) return;
-        float hard = Mathf.Clamp01(speed / a.fullImpactSpeed);
-        float volume = a.impactVolume * Mathf.Lerp(0.3f, 1f, Mathf.Sqrt(hard));
-        if (a.impacts != null && a.impacts.Length > 0) // recorded clips: one set, scaled by volume and pitch
-        {
-            Sfx.Play(a.impacts[Random.Range(0, a.impacts.Length)], position, volume, Mathf.Lerp(1.15f, 0.85f, hard), a.impactRange);
-            return;
-        }
-        if (s_impacts == null) return;
-        AudioClip[] tier = s_impacts[Mathf.Clamp(Mathf.RoundToInt(hard * (ImpactTiers - 1)), 0, ImpactTiers - 1)];
-        Sfx.Play(tier[Random.Range(0, tier.Length)], position, volume, Random.Range(0.96f, 1.04f), a.impactRange);
+        if (!a || a._impacts == null || a._impacts.Length == 0) return;
+        float hard = Mathf.Clamp01(speed / FullImpactSpeed);
+        AudioClip[] tier = a._impacts[Mathf.Clamp(Mathf.RoundToInt(hard * (Tiers - 1)), 0, Tiers - 1)];
+        if (tier == null || tier.Length == 0 || !tier[0]) return;
+        Sfx.Play(tier[Random.Range(0, tier.Length)], position, ImpactVolume * Mathf.Lerp(0.3f, 1f, Mathf.Sqrt(hard)), Random.Range(0.96f, 1.04f), ImpactRange);
     }
 
     /// <summary>A dash started.</summary>
+    /// <summary>The player's dash charged again (VirusHead): a small crystal "ching", from the ball.</summary>
+    public static void Charged(Vector3 ball)
+    {
+        if (!Instance) return;
+        if (!Instance._charged) Instance.Ready();
+        Sfx.Play(Instance._charged, ball, ChargedVolume, Random.Range(0.98f, 1.03f), ChargedRange);
+    }
+
+    /// <summary>A dash spent the core's charge (VirusHead): its shell of energy shattering, from the ball.</summary>
+    public static void Shatter(Vector3 ball)
+    {
+        if (!Instance) return;
+        if (!Instance._shatter) Instance.Ready();
+        Sfx.Play(Instance._shatter, ball, ShatterVolume, Random.Range(0.95f, 1.06f), ShatterRange);
+    }
+
     public static void Burst(Vector3 position)
     {
         var a = Instance;
-        if (!a || a.burstVolume <= 0f) return;
-        Sfx.Play(a.burst ? a.burst : s_burst, position, a.burstVolume, Random.Range(0.95f, 1.08f), a.burstRange);
+        if (!a || !a._burst) return;
+        Sfx.Play(a._burst, position, BurstVolume, Random.Range(0.95f, 1.08f), BurstRange);
     }
-
-    // ---------------- player flight ----------------
 
     void Update()
     {
-        if (!_flight) Ready();
-        if (!_player)
+        if (!_flight || !_flightClip || !_crowdClip) Ready();
+        if (Time.unscaledTime >= _nextScan)
         {
-            VirusMovement m = FindPlayer();
-            _player = m ? m.Organism : null;
+            _nextScan = Time.unscaledTime + ScanEvery;
+            ScanCrowd();
         }
-
-        UpdateCrowd();
+        _crowdLevel = Mathf.MoveTowards(_crowdLevel, _crowdTarget, CrowdVolume / (_crowdTarget > _crowdLevel ? 0.2f : CrowdFade) * Time.deltaTime);
+        Level(_crowd, _crowdLevel, 0.002f, _crowdClip, true);
 
         float target = 0f;
         if (_player && _player.Rb && _player.InState(_player.flying))
-            target = Mathf.Clamp01(_player.Rb.linearVelocity.magnitude / fullFlightSpeed);
-        _open = Mathf.MoveTowards(_open, target, Time.deltaTime / flightEase);
-
-        float volume = flightVolume * Mathf.Pow(_open, flightCurve); // background: it rises only when really moving
-        if (volume <= 0.001f) { if (_flight.isPlaying) _flight.Stop(); return; }
-        if (!_flight.isPlaying)
-        {
-            _flight.clip = flight ? flight : s_flight;
-            _flight.time = Random.Range(0f, _flight.clip.length * 0.9f);
-            _flight.Play();
-        }
-        _flight.volume = volume;
+            target = Mathf.Clamp01(_player.Rb.linearVelocity.magnitude / FullFlightSpeed);
+        _open = Mathf.MoveTowards(_open, target, Time.deltaTime / FlightEase);
+        if (!Level(_flight, FlightVolume * Mathf.Pow(_open, FlightCurve), 0.001f, _flightClip, true)) return; // background: up only when really moving
         _flight.pitch = 0.92f + 0.16f * _open; // pitching a noise bed much reads as a machine
         _flightFilter.cutoffFrequency = 250f + 1500f * _open * _open; // water: stays muffled
     }
 
-    bool Voiced(ISurfaceContact owner)
-    {
-        for (int i = 0; i < voicedWalkers && i < _voiced.Length; i++)
-            if (_voiced[i] && ReferenceEquals(owner, _voiced[i])) return true;
-        return false;
-    }
-
-    // Every scanInterval: how much crawling there is near the camera (the bed's level), and the
-    // nearest few crawlers (voiced). O(creatures) per scan, a distance and a state check each.
+    // How much crawling there is near the camera (the bed's level; driven by motion, since feet keep settling after a
+    // stop) and the nearest few crawlers (voiced). O(creatures): a distance and a state check each.
     void ScanCrowd()
     {
+        if (!_player) { VirusMovement m = Player; _player = m ? m.Organism : null; }
         Vector3 cam = SimulationTicker.CameraPosition;
-        float sum = 0f, range2 = crowdRange * crowdRange;
-        int voiced = Mathf.Min(voicedWalkers, _voiced.Length);
-        for (int i = 0; i < _voiced.Length; i++) { _voiced[i] = null; _voicedDistance[i] = float.MaxValue; }
-
+        float sum = 0f, range2 = CrowdRange * CrowdRange;
+        for (int i = 0; i < Voiced; i++) { _voiced[i] = null; _voicedDistance[i] = float.MaxValue; }
         foreach (Organism o in Organism.All)
         {
             if (!o || o == _player || !o.OnSurface) continue;
@@ -251,86 +201,59 @@ public class CreatureAudio : MonoBehaviour
             float pace = crawl.speed > 0f ? Mathf.Clamp01(crawl.CurrentSpeed / crawl.speed) : 0f;
             if (pace < 0.15f) continue; // standing, or only settling its feet
             float d = Mathf.Sqrt(d2);
-            sum += pace * (1f - d / crowdRange);
-
-            if (d > nearStepRange) continue;
-            for (int k = 0; k < voiced; k++) // insert into the nearest few
+            sum += pace * (1f - d / CrowdRange);
+            if (d > NearStepRange) continue;
+            for (int k = 0; k < Voiced; k++) // insert into the nearest few
             {
                 if (d >= _voicedDistance[k]) continue;
-                for (int m = voiced - 1; m > k; m--) { _voiced[m] = _voiced[m - 1]; _voicedDistance[m] = _voicedDistance[m - 1]; }
+                for (int m = Voiced - 1; m > k; m--) { _voiced[m] = _voiced[m - 1]; _voicedDistance[m] = _voicedDistance[m - 1]; }
                 _voiced[k] = o;
                 _voicedDistance[k] = d;
                 break;
             }
         }
-        _crowdTarget = sum < 0.3f ? 0f : crowdVolume * Mathf.Pow(Mathf.Clamp01(sum / fullCrowd), 0.6f);
-    }
-
-    void UpdateCrowd()
-    {
-        if (Time.unscaledTime >= _nextScan)
-        {
-            _nextScan = Time.unscaledTime + scanInterval;
-            ScanCrowd();
-        }
-        float rate = crowdVolume / (_crowdTarget > _crowdLevel ? 0.2f : crowdFade);
-        _crowdLevel = Mathf.MoveTowards(_crowdLevel, _crowdTarget, rate * Time.deltaTime);
-
-        if (_crowdLevel <= 0.002f) { if (_crowd.isPlaying) _crowd.Stop(); return; }
-        if (!_crowd.isPlaying)
-        {
-            _crowd.clip = crowd ? crowd : s_crowd;
-            _crowd.time = Random.Range(0f, _crowd.clip.length * 0.9f);
-            _crowd.Play();
-        }
-        _crowd.volume = _crowdLevel;
+        _crowdTarget = sum < 0.3f ? 0f : CrowdVolume * Mathf.Pow(Mathf.Clamp01(sum / FullCrowd), 0.6f);
     }
 
     // ---------------- synthesis ----------------
 
     static float[] BuildStep(uint seed)
     {
-        float[] buf = Synth.Stereo(0.25f);
-        var rng = new Synth.Noise(seed * 97u);
+        float[] buf = Stereo(0.25f);
+        var rng = new Noise(seed * 97u);
         float f0 = rng.Range(170f, 240f);
         Bloo(buf, 0, f0, rng.Range(9f, 14f), 1f, 0f, ref rng);
-        Synth.Normalize(buf, 0.7f);
-        return buf;
+        return Normalize(buf, 0.7f);
     }
 
-    // "bloo": the pitch starts ~35% high and glides down into f0 over ~40 ms (the "bl" into the
-    // "oo"), a soft ~8 ms onset, a faint 2nd harmonic for roundness, a slight gel wobble, and only a
-    // breath of low wet noise. Dark (1.2 kHz) and short (~0.15 s).
-    static void Bloo(float[] buf, int from, float f0, float wobble, float gain, float pan, ref Synth.Noise rng)
+    // "bloo": pitch starts ~35% high and glides into f0 over ~40 ms, ~8 ms onset, a faint 2nd harmonic, a slight gel
+    // wobble, a breath of low wet noise; dark (1.2 kHz), ~0.15 s. (A bright click / thumpy squelch were too sharp.)
+    static void Bloo(float[] buf, int from, float f0, float wobble, float gain, float pan, ref Noise rng)
     {
-        Synth.Biquad wet = default, soft = default;
+        Biquad wet = default, soft = default;
         wet.Bandpass(rng.Range(350f, 600f), 1.5f);
         soft.Lowpass(1200f, 0.7f);
         float l = gain * Mathf.Sqrt(1f - pan), r = gain * Mathf.Sqrt(1f + pan);
-        int count = Mathf.Min(buf.Length / 2 - from, Synth.Samples(0.2f));
+        int count = Mathf.Min(buf.Length / 2 - from, Samples(0.2f));
         double phase = 0;
         for (int i = 0; i < count; i++)
         {
-            float t = i / (float)Synth.Rate;
+            float t = i / (float)Rate;
             float f = f0 * (1f + 0.35f * Mathf.Exp(-t * 25f)) * (1f + 0.04f * Mathf.Exp(-t * 20f) * Mathf.Sin(2f * Mathf.PI * wobble * t));
-            phase += 2.0 * System.Math.PI * f / Synth.Rate;
+            phase += 2.0 * System.Math.PI * f / Rate;
             float env = Mathf.SmoothStep(0f, 1f, t / 0.008f) * Mathf.Exp(-t * 22f);
             float tone = (float)System.Math.Sin(phase) + 0.15f * (float)System.Math.Sin(2.0 * phase);
             float v = soft.Process((tone + wet.Process(rng.Next()) * 0.25f) * env);
-            int k = (from + i) * 2;
-            buf[k] += v * l;
-            buf[k + 1] += v * r;
+            Add(buf, from + i, v * l, v * r);
         }
     }
 
-    // Trampoline bounce at 'strength' 0 (a light hop) .. 1 (a hard landing): a stretchy "sproing"
-    // then rebounds, each gap shorter than the last (a ball settling), each quieter, a little higher
-    // and shorter. Harder: lower, a bigger glide, more bounces, longer gaps and rings, and a deep
-    // membrane thump under the first. A few bubbles.
+    // Trampoline bounce, 'strength' 0 (light hop) .. 1 (hard landing): a "sproing" then rebounds, each gap x0.68,
+    // quieter, a little higher and shorter. Harder: lower, bigger glide, more bounces, longer rings, a membrane thump.
     static float[] BuildImpact(uint seed, float strength)
     {
-        float[] buf = Synth.Stereo(2f);
-        var rng = new Synth.Noise(seed * 131u);
+        float[] buf = Stereo(2f);
+        var rng = new Noise(seed * 131u);
         int bounces = 2 + Mathf.RoundToInt(4f * strength);
         float f0 = Mathf.Lerp(135f, 75f, strength) * rng.Range(0.94f, 1.06f);
         float sweep = Mathf.Lerp(0.45f, 1f, strength);      // how far the pitch glides up (x f0)
@@ -346,128 +269,156 @@ public class CreatureAudio : MonoBehaviour
         }
         Membrane(buf, Mathf.Lerp(62f, 48f, strength), 0.6f * strength);
         for (int k = 0, n = 2 + Mathf.RoundToInt(3f * strength); k < n; k++)
-            Synth.Bubble(buf, rng.Range(0.05f, 0.4f), rng.Range(350f, 750f), rng.Range(0.04f, 0.08f), 0.1f, rng.Range(-0.3f, 0.3f));
+            Bubble(buf, rng.Range(0.05f, 0.4f), rng.Range(350f, 750f), rng.Range(0.04f, 0.08f), 0.1f, rng.Range(-0.3f, 0.3f));
         Lowpass(buf, 3200f);
-        Synth.Reverb(buf, 0.15f, 0.6f, 0.6f);
-        Synth.Normalize(buf, Mathf.Lerp(0.6f, 0.9f, strength));
-        return buf;
+        Reverb(buf, 0.15f, 0.6f, 0.6f);
+        return Normalize(buf, Mathf.Lerp(0.6f, 0.9f, strength));
     }
 
-    // One bounce, the trampoline "sproing": the pitch glides from 0.7x up by 'sweep' as the skin
-    // stretches, a spring vibrato wobbling it and dying away; a touch of 2nd and 3rd harmonic for a
-    // rubbery tone; a short soft slap at contact.
+    // One bounce: the pitch glides from 0.7x up by 'sweep' as the skin stretches, a dying spring vibrato, a touch of
+    // 2nd / 3rd harmonic (rubbery), a short soft slap at contact.
     static void Sproing(float[] buf, float start, float f0, float sweep, float amp, float decay, float wobble, uint seed)
     {
-        var rng = new Synth.Noise(seed * 977u + 5u);
-        Synth.Biquad slap = default;
+        var rng = new Noise(seed * 977u + 5u);
+        Biquad slap = default;
         slap.Lowpass(1500f, 0.8f);
-        int from = Synth.Samples(start), count = Mathf.Min(buf.Length / 2 - from, Synth.Samples(6f / decay));
+        int from = Samples(start), count = Mathf.Min(buf.Length / 2 - from, Samples(6f / decay));
         double phase = 0;
         for (int i = 0; i < count; i++)
         {
-            float t = i / (float)Synth.Rate;
+            float t = i / (float)Rate;
             float glide = 0.7f + sweep * (1f - Mathf.Exp(-t * 16f));
             float vibrato = 1f + 0.09f * Mathf.Exp(-t * 3.5f) * Mathf.Sin(2f * Mathf.PI * wobble * t);
-            phase += 2.0 * System.Math.PI * f0 * glide * vibrato / Synth.Rate;
+            phase += 2.0 * System.Math.PI * f0 * glide * vibrato / Rate;
             float env = amp * Mathf.Exp(-t * decay) * Mathf.Min(1f, t * 300f);
             float body = ((float)System.Math.Sin(phase) + 0.3f * (float)System.Math.Sin(2.0 * phase)
                           + 0.1f * (float)System.Math.Sin(3.0 * phase)) * env;
             float wet = slap.Process(rng.Next()) * amp * 0.25f * Mathf.Exp(-t * 70f);
-            int k = (from + i) * 2;
-            buf[k] += body + wet;
-            buf[k + 1] += body + wet;
+            Add(buf, from + i, body + wet);
         }
     }
 
-    // The trampoline's skin: a deep thump that drops in pitch, under the first bounce.
+    // The trampoline's skin: a deep thump dropping in pitch, under the first bounce.
     static void Membrane(float[] buf, float freq, float amp)
     {
         if (amp <= 0f) return;
-        int count = Mathf.Min(buf.Length / 2, Synth.Samples(0.6f));
+        int count = Mathf.Min(buf.Length / 2, Samples(0.6f));
         double phase = 0;
         for (int i = 0; i < count; i++)
         {
-            float t = i / (float)Synth.Rate;
-            phase += 2.0 * System.Math.PI * freq * (1f + 0.5f * Mathf.Exp(-t * 20f)) / Synth.Rate;
-            float v = (float)System.Math.Sin(phase) * amp * Mathf.Exp(-t * 9f) * Mathf.Min(1f, t * 300f);
-            buf[i * 2] += v;
-            buf[i * 2 + 1] += v;
+            float t = i / (float)Rate;
+            phase += 2.0 * System.Math.PI * freq * (1f + 0.5f * Mathf.Exp(-t * 20f)) / Rate;
+            Add(buf, i, (float)System.Math.Sin(phase) * amp * Mathf.Exp(-t * 9f) * Mathf.Min(1f, t * 300f));
         }
     }
 
-    static void Lowpass(float[] buf, float hz)
+    // The dash charged again: the crystal re-forming, a shatter run backwards (the user: a "ching", "not enough ch",
+    // "a different kind of shatter", not a "ding"): tiny glass tinkles quickening and swelling together over 0.22 s,
+    // landing on a crisp "tsch" (two bright noise bursts) with a brief high glint and a few short sparkles after. No held
+    // tone (a sustained crystal partial read as a ding).
+    static float[] BuildCharged()
     {
-        Synth.Biquad l = default, r = default;
-        l.Lowpass(hz, 0.7f); r.Lowpass(hz, 0.7f);
-        for (int i = 0; i < buf.Length / 2; i++) { buf[i * 2] = l.Process(buf[i * 2]); buf[i * 2 + 1] = r.Process(buf[i * 2 + 1]); }
+        const float Land = 0.22f;
+        float[] buf = Stereo(1.2f);
+        var rng = new Noise(61);
+        for (int k = 0; k < 26; k++)
+        {
+            float u = rng.Range(0f, 1f), at = Land * (1f - Mathf.Sqrt(u)); // quickening toward the landing
+            float near = at / Land;                                        // 0 far .. 1 at the landing
+            Bell(buf, at, rng.Range(4200f, 8800f), 0.025f + 0.07f * near * near, rng.Range(0.025f, 0.06f), rng.Range(-0.5f, 0.5f));
+        }
+        Grain(buf, Land, 9000f, 0.9f, 0.035f, 0.75f, 0.08f, 63);    // the "tsch"
+        Grain(buf, Land + 0.002f, 5600f, 1.4f, 0.02f, 0.4f, -0.12f, 65);
+        Bell(buf, Land + 0.003f, 4186f, 0.14f, 0.12f, 0f);           // a brief glint, no ring
+        for (int k = 0; k < 7; k++)
+            Bell(buf, Land + 0.01f + k * 0.022f + rng.Range(0f, 0.012f), rng.Range(5200f, 9000f), 0.05f * (1f - k / 8f), 0.05f, rng.Range(-0.6f, 0.6f));
+        Highpass(buf, 900f);
+        Lowpass(buf, 13000f);
+        Reverb(buf, 0.22f, 0.78f, 0.4f);
+        return Normalize(buf, 0.8f);
+    }
+
+    // The dash spent the core's charge: its shell breaking under the push (the user: a shattering sound, then "too magic,
+    // not fitting of boost": a spray of glassy tinkles read as a spell). Kinetic now: a hard crack, a quick crunch of
+    // short resonant glass grains (all within ~0.09 s), a deep thump under it; a small dry room. The dash's own whoosh
+    // (Burst) plays beside it.
+    static float[] BuildShatter()
+    {
+        float[] buf = Stereo(0.8f);
+        Glide(buf, 0f, 0.35f, 180f, 55f, 0.002f, 14f, 0.6f, 0.08f);       // the thump
+        Grain(buf, 0f, 2600f, 0.8f, 0.012f, 0.7f, 0f, 51);                  // the crack
+        Grain(buf, 0.001f, 5200f, 1.2f, 0.008f, 0.4f, 0.15f, 53);
+        var rng = new Noise(57);
+        for (int k = 0; k < 22; k++)                                        // the crunch
+        {
+            float u = rng.Range(0f, 1f), at = 0.004f + u * 0.085f;
+            Grain(buf, at, rng.Range(1500f, 6000f), rng.Range(3f, 6f), rng.Range(0.004f, 0.012f),
+                  0.25f * (1f - 0.7f * u), rng.Range(-0.5f, 0.5f), (uint)(60 + k));
+        }
+        Bell(buf, 0.006f, 1720f, 0.12f, 0.03f, -0.2f);                      // two glassy knocks, no ring
+        Bell(buf, 0.018f, 2580f, 0.09f, 0.025f, 0.25f);
+        Lowpass(buf, 9000f);
+        Reverb(buf, 0.15f, 0.6f, 0.5f);
+        return Normalize(buf, 0.85f);
     }
 
     // Underwater whoosh with a trail of bubbles.
     static float[] BuildBurst()
     {
-        float[] buf = Synth.Stereo(1f);
-        Synth.Swoosh(buf, 0f, 0.5f, 250f, 1800f, 0.9f, 0.8f, 21);
-        var rng = new Synth.Noise(23);
+        float[] buf = Stereo(1f);
+        Swoosh(buf, 0f, 0.5f, 250f, 1800f, 0.9f, 0.8f, 21);
+        var rng = new Noise(23);
         for (int b = 0; b < 6; b++)
-            Synth.Bubble(buf, rng.Range(0.1f, 0.6f), rng.Range(500f, 1200f), rng.Range(0.03f, 0.07f), 0.15f, 0f);
+            Bubble(buf, rng.Range(0.1f, 0.6f), rng.Range(500f, 1200f), rng.Range(0.03f, 0.07f), 0.15f, 0f);
         Lowpass(buf, 2200f);
-        Synth.Reverb(buf, 0.2f, 0.6f, 0.5f);
-        Synth.Normalize(buf, 0.8f);
-        return buf;
+        Reverb(buf, 0.2f, 0.6f, 0.5f);
+        return Normalize(buf, 0.8f);
     }
 
-    // Gliding through water, a seamless 6 s loop: brown noise (deep, soft, no hiss) low-passed,
-    // plus a broad, quiet "flow" band a little higher that the speed filter opens up, both swelling
-    // slowly and unevenly on each side so it breathes. Nothing narrow or resonant, nothing bright.
+    // Water, not air (6 s loop): brown noise low-passed + a broad quiet "flow" band the speed filter opens, swelling
+    // slowly and unevenly per side. Nothing narrow, resonant or bright (bubbles shrill, gurgle band unpleasant).
     static float[] BuildFlight()
     {
         const float Length = 6f, Fade = 1f;
-        float[] buf = Synth.Stereo(Length + Fade);
+        float[] buf = Stereo(Length + Fade);
         int frames = buf.Length / 2;
         for (int ch = 0; ch < 2; ch++)
         {
-            var rng = new Synth.Noise((uint)(31 + ch * 17));
-            Synth.Biquad deep = default, flow = default;
+            var rng = new Noise((uint)(31 + ch * 17));
+            Biquad deep = default, flow = default;
             deep.Lowpass(320f, 0.6f);
             flow.Bandpass(650f, 0.6f);
-            float p1 = rng.Range(0f, 6.28f), p2 = rng.Range(0f, 6.28f);
-            float brown = 0f;
+            float p1 = rng.Range(0f, 6.28f), p2 = rng.Range(0f, 6.28f), brown = 0f;
             for (int i = 0; i < frames; i++)
             {
-                float t = i / (float)Synth.Rate, w = rng.Next();
+                float t = i / (float)Rate, w = rng.Next();
                 brown = (brown + 0.02f * w) / 1.02f; // leaky integrator: brown noise
                 float swell = (0.75f + 0.25f * Mathf.Sin(2f * Mathf.PI * 0.17f * t + p1)) * (0.85f + 0.15f * Mathf.Sin(2f * Mathf.PI * 0.41f * t + p2));
                 float flowSwell = 0.6f + 0.4f * Mathf.Sin(2f * Mathf.PI * 0.29f * t + p2);
                 buf[i * 2 + ch] = deep.Process(brown * 6f) * swell + flow.Process(w) * 0.5f * flowSwell;
             }
         }
-        // Thin out the rumble under ~140 Hz: that weight is what made it sit in front of everything.
-        Synth.Biquad hl = default, hr = default;
-        hl.Highpass(140f, 0.7f); hr.Highpass(140f, 0.7f);
-        for (int i = 0; i < frames; i++) { buf[i * 2] = hl.Process(buf[i * 2]); buf[i * 2 + 1] = hr.Process(buf[i * 2 + 1]); }
-        Synth.Reverb(buf, 0.15f, 0.7f, 0.7f);
-        float[] loop = Synth.Loop(buf, Length, Fade);
-        Synth.Normalize(loop, 0.8f, false);
-        return loop;
+        Highpass(buf, 140f); // the rumble under ~140 Hz made it sit in front of everything
+        Reverb(buf, 0.15f, 0.7f, 0.7f);
+        return Normalize(Loop(buf, Length, Fade), 0.8f, false);
     }
 
-    // Crowd bed, a seamless 6 s loop: a soft low wash (brown noise, low-passed) with many quiet,
-    // low "bloo" steps too dense to pick out, spread across the stereo field: a texture, not a
-    // spray of distinct pitched blips (that sounded like popcorn).
+    // Crowd bed (6 s loop): a soft low brown-noise wash + 450 quiet low "bloo"s, too dense to pick out (sparse pitched
+    // blips sounded like popcorn).
     static float[] BuildCrowd()
     {
         const float Length = 6f, Fade = 0.8f;
-        float[] buf = Synth.Stereo(Length + Fade);
-        var rng = new Synth.Noise(77);
+        float[] buf = Stereo(Length + Fade);
+        var rng = new Noise(77);
         for (int e = 0; e < 450; e++)
         {
-            int from = Synth.Samples(rng.Range(0f, Length + Fade - 0.2f));
+            int from = Samples(rng.Range(0f, Length + Fade - 0.2f));
             Bloo(buf, from, rng.Range(110f, 180f), rng.Range(9f, 14f), rng.Range(0.15f, 0.5f), rng.Range(-0.8f, 0.8f), ref rng);
         }
         for (int ch = 0; ch < 2; ch++)
         {
-            var n = new Synth.Noise((uint)(55 + ch));
-            Synth.Biquad lp = default;
+            var n = new Noise((uint)(55 + ch));
+            Biquad lp = default;
             lp.Lowpass(400f, 0.6f);
             float brown = 0f;
             for (int i = 0; i < buf.Length / 2; i++)
@@ -477,9 +428,7 @@ public class CreatureAudio : MonoBehaviour
             }
         }
         Lowpass(buf, 900f);
-        Synth.Reverb(buf, 0.2f, 0.6f, 0.6f);
-        float[] loop = Synth.Loop(buf, Length, Fade);
-        Synth.Normalize(loop, 0.8f, false);
-        return loop;
+        Reverb(buf, 0.2f, 0.6f, 0.6f);
+        return Normalize(Loop(buf, Length, Fade), 0.8f, false);
     }
 }

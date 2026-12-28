@@ -74,7 +74,7 @@ Shader "Custom/FarFieldCell"
         Tags { "RenderPipeline" = "UniversalPipeline" "RenderType" = "Opaque" "Queue" = "Geometry+50" }
 
         HLSLINCLUDE
-        #include "../BloodCellCore.hlsl" // the cells' properties, noise (+ Core, StreamFade)
+        #include "../Rendering/BloodCellCore.hlsl" // the cells' properties, noise (+ Core, StreamFade)
         #include "FarFieldCore.hlsl"
         ENDHLSL
 
@@ -87,9 +87,10 @@ Shader "Custom/FarFieldCell"
             #pragma vertex vert
             #pragma fragment farFrag
             #pragma target 4.5
+            #pragma multi_compile_local _ FAR_POSE_SWARM // swarm agents (AgentLook)
             #pragma multi_compile_fog
             #define _SHADING_CEL 1
-            #include "../BloodCellForward.hlsl" // CellShade
+            #include "../Rendering/BloodCellForward.hlsl" // CellShade
 
             struct FarVaryings
             {
@@ -109,7 +110,7 @@ Shader "Custom/FarFieldCell"
                 float seed;
                 o.positionWS = FarWorld(v, p, o.normalWS, o.fades, seed);
                 o.positionCS = TransformWorldToHClip(o.positionWS);
-                o.mapPos = v.positionOS.xyz * p.scale.xyz;
+                o.mapPos = FarPartPoint(v.positionOS.xyz) * p.scale.xyz;
                 o.fog = ComputeFogFactor(o.positionCS.z);
                 o.rotation = p.rotation;
                 return o;
@@ -143,6 +144,7 @@ Shader "Custom/FarFieldCell"
             #pragma vertex vert
             #pragma fragment frag
             #pragma target 4.5
+            #pragma multi_compile_local _ FAR_POSE_SWARM // swarm agents (AgentLook)
             struct Varyings { float4 positionCS : SV_POSITION; nointerpolation float2 fades : TEXCOORD0; };
 
             Varyings vert(FarAttributes v)
@@ -166,6 +168,7 @@ Shader "Custom/FarFieldCell"
             #pragma vertex vert
             #pragma fragment frag
             #pragma target 4.5
+            #pragma multi_compile_local _ FAR_POSE_SWARM // swarm agents (AgentLook)
             #pragma multi_compile_fragment _ _GBUFFER_NORMALS_OCT
             #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Packing.hlsl"
 

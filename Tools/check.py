@@ -9,10 +9,10 @@ usage: python Tools/check.py            C# + every pass of shaders changed in gi
        python Tools/check.py --hook     Stop hook: C# / shaders changed since the last clean run, silent if none;
                                         exit 2 with the errors on stderr (Claude sees them and fixes them)
 
-C#: references, defines and language version come from Assembly-CSharp.csproj (its HintPaths, and its project
-references as Library/ScriptAssemblies/<name>.dll); the file list comes from disk (the csproj's is often stale):
-Assets/*.cs + Assets/Viral/**/*.cs minus Editor/ folders and the old project's Command.cs / Entity.cs / Map.cs (their
-type-lookup errors stop the compiler before flow analysis and hide real errors like CS0165).
+C#: the Viral assembly (Assets/Viral/Viral.asmdef, Assets/Viral/**/*.cs minus Editor/), then Viral.Editor (the Editor/
+folders) against it. File lists from disk (the csproj's is often stale). References, defines and language version come from Viral.csproj (falling back to
+Assembly-CSharp.csproj until Unity has generated it): its HintPaths, and its project references as
+Library/ScriptAssemblies/<name>.dll. The old project's scripts in Assets/ are another assembly and aren't checked.
 Shaders: every pass (by index) / kernel, in parallel, default variant only (check a keyword variant by hand:
 hlslc.py ... KEYWORD); hull / domain stages and CGPROGRAM shaders aren't checked (listed as notes).
 """
@@ -20,8 +20,7 @@ import json, os, re, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VIRAL = os.path.join(ROOT, 'Assets', 'Viral')
-CSPROJ = os.path.join(ROOT, 'Assembly-CSharp.csproj')
-OLD_PROJECT = {'Command.cs', 'Entity.cs', 'Map.cs'}
+CSPROJ = next(p for p in (os.path.join(ROOT, n + '.csproj') for n in ('Viral', 'Assembly-CSharp')) if os.path.exists(p))
 SHADER_EXT = ('.shader', '.compute')
 INCLUDE_EXT = ('.hlsl', '.cginc')
 WORK = os.path.join(tempfile.gettempdir(), 'frognet-check')
@@ -34,22 +33,23 @@ def rel(p): return os.path.relpath(p, ROOT).replace('\\', '/')
 
 # ---------- C# ----------
 
-def cs_files():
-    files = [os.path.join(ROOT, 'Assets', f) for f in os.listdir(os.path.join(ROOT, 'Assets'))
-             if f.endswith('.cs') and f not in OLD_PROJECT]
+def cs_files(editor=False):
+    """The Viral assembly's files, or (editor) Viral.Editor's: those under an Editor/ folder."""
+    files = []
     for d, dirs, fs in os.walk(VIRAL):
-        dirs[:] = [x for x in dirs if x != 'Editor' and not x.endswith('~')]
+        dirs[:] = [x for x in dirs if not x.endswith('~') and (editor or x != 'Editor')]
+        if editor and os.sep + 'Editor' + os.sep not in d + os.sep: continue
         files += [os.path.join(d, f) for f in fs if f.endswith('.cs')]
     return sorted(files)
 
 
-def check_cs(files):
+def check_cs(files, name='check', extra_refs=()):
     proj = open(CSPROJ, encoding='utf-8').read()
     defines = re.search(r'<DefineConstants>(.*?)</DefineConstants>', proj).group(1)
     lang = (re.search(r'<LangVersion>(.*?)</LangVersion>', proj) or [None, '9.0'])[1]
     refs = re.findall(r'<HintPath>(.*?)</HintPath>', proj)
-    for name in re.findall(r'<ProjectReference Include="(.*?)\.csproj"', proj):
-        dll = os.path.join(ROOT, 'Library', 'ScriptAssemblies', name + '.dll')
+    for proj_ref in re.findall(r'<ProjectReference Include="(.*?)\.csproj"', proj):
+        dll = os.path.join(ROOT, 'Library', 'ScriptAssemblies', proj_ref + '.dll')
         if os.path.exists(dll): refs.append(dll)
     engine = next(r for r in refs if r.endswith('UnityEngine.dll'))
     data = engine[:engine.index(os.sep + 'Managed' + os.sep)] if os.sep + 'Managed' + os.sep in engine \
@@ -57,17 +57,25 @@ def check_cs(files):
     dotnet = os.path.join(data, 'NetCoreRuntime', 'dotnet.exe')
     csc = os.path.join(data, 'DotNetSdkRoslyn', 'csc.dll')
 
-    rsp = os.path.join(WORK, 'check.rsp')
+    # Per process: several checks can run at once (hook + agents) and must not share the rsp / dll.
+    rsp = os.path.join(WORK, '%s-%d.rsp' % (name, os.getpid()))
     with open(rsp, 'w', encoding='utf-8') as f:
         f.write('-nostdlib+ -noconfig -target:library -nologo -langversion:%s -nowarn:0169,0414,0649,0162,0168,0219\n' % lang)
-        f.write('-out:"%s"\n' % os.path.join(WORK, 'check.dll'))
+        f.write('-out:"%s"\n' % dll_path(name))
+        for r in extra_refs: f.write('-r:"%s"\n' % r)
         f.write('-define:%s\n' % defines)
         for r in refs: f.write('-r:"%s"\n' % os.path.join(ROOT, r) if not os.path.isabs(r) else '-r:"%s"\n' % r)
         for s in files: f.write('"%s"\n' % s)
     out = subprocess.run([dotnet, csc, '@' + rsp], cwd=ROOT, capture_output=True, text=True, errors='replace')
-    errors = sorted({l.replace(ROOT + os.sep, '').strip() for l in (out.stdout + out.stderr).splitlines()
-                     if ': error ' in l})
+    os.remove(rsp)
+    text = (out.stdout + out.stderr).splitlines()
+    errors = sorted({l.replace(ROOT + os.sep, '').strip() for l in text if re.search(r'\berror CS\d+', l)})
+    if out.returncode != 0 and not errors:  # never report a failed compile as clean
+        errors = ['compiler exit %d: %s' % (out.returncode, ' | '.join(l.strip() for l in text[-5:]))]
     return errors, out.returncode == 0 and not errors
+
+
+def dll_path(name): return os.path.join(WORK, '%s-%d.dll' % (name, os.getpid()))
 
 
 # Mathf.Max / Min with 3+ arguments take a params float[]: an allocation per call (40 KB/frame in FarField once).
@@ -91,6 +99,92 @@ def params_minmax(files):
             if commas >= 2:
                 found.append('%s(%d): error: Mathf.%s with %d arguments allocates a params array; nest 2-argument calls'
                              % (rel(path), src.count('\n', 0, m.start()) + 1, m.group(1), commas + 1))
+    return found
+
+
+# Domain reload is off when entering play mode (fast Play), so static state survives from the last session: every static
+# that holds state must be reset in a [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+# method in the same file (its name must appear in one), or say why not with '// static-ok: <why>' on its line.
+# State = a non-readonly / non-const static field, a static event, a static auto-property with a setter, or a static
+# readonly collection (List / Dictionary / HashSet / Queue / Stack / LinkedList; its contents are state).
+STATIC_DECL = re.compile(  # one line: modifiers, type (generics may hold tuples), first name, then ; = , or { get/set
+    r'^[ \t]*(?:\[[^\]\n]*\][ \t]*)*(?:(?:public|private|protected|internal|new|unsafe|volatile)[ \t]+)*static[ \t]+'
+    r'(?P<mods>(?:(?:public|private|protected|internal|readonly|volatile|event)[ \t]+)*)'
+    r'(?P<type>[\w.]+(?:<[^;={}\n]*>)?(?:\[[, \t]*\])*\??|\([^;={}\n]*\)(?:\[[, \t]*\])*)[ \t]+(?P<name>\w+)[ \t]*'
+    r'(?P<end>;|=(?!>)|,|\{[ \t]*(?:get|set|private|protected|internal|public))', re.M)
+COLLECTIONS = ('List<', 'Dictionary<', 'HashSet<', 'Queue<', 'Stack<', 'LinkedList<', 'SortedList<', 'SortedDictionary<')
+RESET_ATTR = re.compile(r'RuntimeInitializeLoadType\.SubsystemRegistration\)\]')
+
+def _strip(src):  # comments and strings out, same length, so offsets and line numbers hold
+    out = re.sub(r'//[^\n]*|/\*.*?\*/|@"(?:[^"]|"")*"|\$?"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\])\'',
+                 lambda m: re.sub(r'[^\n]', ' ', m.group(0)), src, flags=re.S)
+    return out
+
+def _reset_bodies(code):
+    bodies = []
+    for m in RESET_ATTR.finditer(code):
+        close = code.find(')', code.find('(', m.end()))  # the method's parameter list
+        if close < 0: continue
+        rest = code[close + 1:].lstrip()
+        if rest.startswith('=>'):
+            start = close + 1 + (len(code) - close - 1 - len(rest))
+            bodies.append(code[start:code.find(';', start) + 1])
+            continue
+        i = code.find('{', close)
+        depth, j = 0, i
+        while 0 <= j < len(code):
+            depth += code[j] == '{'
+            depth -= code[j] == '}'
+            j += 1
+            if depth == 0: break
+        bodies.append(code[i:j])
+    return ' '.join(bodies)
+
+
+def _names(code, m):  # every name a field declaration declares: `static int a = -1, b;` -> a, b
+    if m.group('end') != '=' and m.group('end') != ',': return [m.group('name')]
+    names, depth, i, part = [m.group('name')], 0, m.end('name'), ''
+    while i < len(code):
+        c = code[i]
+        if c in '([{<': depth += 1
+        elif c in ')]}>': depth -= 1
+        elif c == ';' and depth <= 0: break
+        elif c == ',' and depth == 0:
+            nm = re.match(r'\s*(\w+)\s*(?:=|,|;)', code[i + 1:])
+            if nm: names.append(nm.group(1))
+        i += 1
+    return names
+
+
+def static_state(files):
+    found = []
+    for path in files:
+        src = open(path, encoding='utf-8-sig', errors='replace').read()
+        code = _strip(src)
+        resets = _reset_bodies(code)
+        lines = src.split('\n')
+        for m in STATIC_DECL.finditer(code):
+            ln = code.count('\n', 0, m.start())
+            if 'static-ok' in lines[ln]: continue
+            typ, end, mods = m.group('type'), m.group('end'), m.group('mods')
+            if typ in ('class', 'struct', 'enum', 'interface', 'const', 'delegate', 'void', 'operator'): continue
+            if re.search(r'>\s*\w+\s*\(', typ): continue  # `static List<float> Hit(... List<Vector4> spheres`: a method
+            readonly, is_event = 'readonly' in mods, 'event' in mods
+            if end.startswith('{'):  # property: only an auto-property with a setter is state
+                tail = code[m.end('name'):code.find('}', m.end('name')) + 1]
+                if not re.search(r'\bset\s*;', tail): continue
+            elif readonly and not any(typ.startswith(c) or ('.' + c) in typ for c in COLLECTIONS): continue
+            for name in _names(code, m):  # (DontSave GameObjects: see the loop after this one)
+                if not re.search(r'\b' + name + r'\b', resets):
+                    found.append('%s(%d): error: static %s%s is not reset at play start (domain reload is off): reset it in a '
+                                 'SubsystemRegistration method, or mark the line // static-ok: <why>'
+                                 % (rel(path), ln + 1, 'event ' if is_event else '', name))
+        # A DontSave GameObject outlives play mode; made directly, last session's copy lingers (PlayObjects.Make cleans up).
+        for m in re.finditer(r'new GameObject\([^;]*?hideFlags\s*=\s*HideFlags\.(?:HideAnd)?DontSave', code):
+            ln = code.count('\n', 0, m.start())
+            if 'static-ok' not in lines[ln]:
+                found.append('%s(%d): error: a DontSave GameObject outlives play mode: make it with PlayObjects.Make, or '
+                             'mark the line // static-ok: <how its leftover is destroyed>' % (rel(path), ln + 1))
     return found
 
 
@@ -193,8 +287,9 @@ def main():
     do_shaders = not (args & {'--cs'})
 
     files = cs_files()
+    editor_files = cs_files(editor=True)
     shaders_all = viral_shaders()
-    now = stamps(files + shaders_all)
+    now = stamps(files + editor_files + shaders_all)
     last = load_state()
     changed_since = [os.path.join(ROOT, p) for p, t in now.items() if last.get(p) != t]
 
@@ -211,11 +306,17 @@ def main():
     report, ok = [], True
     if do_cs:
         errors, cs_ok = check_cs(files)
-        lint = params_minmax(files)
+        if cs_ok:  # Viral.Editor against the Viral dll just built
+            ed_errors, ed_ok = check_cs(editor_files, 'check-editor', [dll_path('check')])
+            errors += ed_errors
+            cs_ok &= ed_ok
+        for n in ('check', 'check-editor'):
+            if os.path.exists(dll_path(n)): os.remove(dll_path(n))
+        lint = params_minmax(files) + static_state(files)
         errors += lint
         cs_ok &= not lint
         ok &= cs_ok
-        report.append('C#: %d files, %s' % (len(files), 'OK' if cs_ok else '%d error(s)' % len(errors)))
+        report.append('C#: %d files, %s' % (len(files) + len(editor_files), 'OK' if cs_ok else '%d error(s)' % len(errors)))
         report += ['  ' + e for e in errors[:40]]
         if len(errors) > 40: report.append('  ... %d more' % (len(errors) - 40))
     if do_shaders:

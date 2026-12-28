@@ -131,6 +131,24 @@ MonoBehaviour:
     anchor: 0
     nearAnchors: 0.6
     anchorHeight: {x: 2, y: 10}
+  - name: Schools
+    role: 0
+    prefabs:
+    - prefab: {fileID: 3300000000000000001, guid: 8be51dcd7bd94d379e8798dce8792a60, type: 3}
+      weight: 0.8
+    - prefab: {fileID: 3400000000000000001, guid: 72173d5909de42d784baa8ddeae0b443, type: 3}
+      weight: 1
+    perSector: {x: 0.4, y: 1.4}
+    followDensity: 0.5
+    sizing: 0
+    size: {x: 1, y: 1}
+    sizeSkew: 1
+    randomRotation: 0
+    massWithSize: 0
+    spacing: 25
+    anchor: 0
+    nearAnchors: 0
+    anchorHeight: {x: 2, y: 6}
   catalog: []
   sectorSize: 200
   loadDistance: 350

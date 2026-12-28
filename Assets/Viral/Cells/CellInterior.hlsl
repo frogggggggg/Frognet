@@ -6,7 +6,7 @@
 #ifndef CELL_INTERIOR_INCLUDED
 #define CELL_INTERIOR_INCLUDED
 
-#include "../FocusSweep.hlsl"
+#include "../Rendering/FocusSweep.hlsl"
 
 struct CellFrame
 {

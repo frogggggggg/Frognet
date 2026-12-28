@@ -46,7 +46,7 @@ Shader "Custom/CellInteriorMotes"
 
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
             #include "CellInterior.hlsl"
-            #include "../Substances/SubstanceLook.hlsl"
+            #include "../World/SubstanceLook.hlsl"
 
             CBUFFER_START(UnityPerMaterial)
                 float _Brightness;

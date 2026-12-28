@@ -102,16 +102,17 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 6074b84256bf8df44aec08ddc0ab3b65, type: 3}
   m_Name: 
   m_EditorClassIdentifier: 
-  splitConcaveCollider: 1
-  colliderTolerance: 0.012
-  colliderPieces: 48
-  detailDistance: 50
+  _hull: {fileID: 0}
+  _pieces: []
+  _detailed: 0
   meshRenderer: {fileID: 2465077491696264421}
-  creaseAngle: 60
   isCell: 1
+  isVesselWall: 0
+  _bakedFrom: {fileID: 0}
   referenceSpeed: 100
-  mergeDistance: 0.6
-  mergeTime: 0.1
+  _tendrilOrigin: {x: 0, y: 0, z: 0, w: 0}
+  _tendrilNormal: {x: 0, y: 0, z: 0, w: 0}
+  _tendrilColor: {x: 0, y: 0, z: 0, w: 0}
 --- !u!54 &307347198651657751
 Rigidbody:
   m_ObjectHideFlags: 0
@@ -180,3 +181,4 @@ MonoBehaviour:
   seed: 0
   organelles: []
   store: []
+  dna: []

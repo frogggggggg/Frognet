@@ -5,14 +5,22 @@
 // float creep). Visible ones are appended to the near or far list; _Args[g * 5 + 1] counts them.
 #pragma kernel Place
 
+#define MAX_BREACHES 8
+
 struct Posed { float4 position, rotation, extra; }; // xyz + body radius; quaternion; x seed, y fade
 
 RWStructuredBuffer<Posed> _Posed;
 RWStructuredBuffer<uint> _Visible; // near list at 0, far list at _Count
 RWStructuredBuffer<uint> _Args;    // 2 x IndirectDrawIndexedArgs
+
 Texture2D<float4> _RadiusTex; SamplerState sampler_RadiusTex; // Vessel's: r = tube radius at S / L
 
 uint _Count;
+int _BreachCount;
+float4 _BreachPos[MAX_BREACHES];    // xyz world pos, w max radius
+float4 _BreachNormal[MAX_BREACHES]; // xyz inward normal, w open radius
+float4 _BreachState[MAX_BREACHES];  // x rupture01, y clot01, z heal01, w suction01
+float4 _BreachTiming[MAX_BREACHES]; // x bPhi, y bTheta, z age, w clotEndAge
 float4 _Planes[6];
 float4 _CameraPos; // xyz, w pixels per (metre at 1 m)
 float4 _VesselC;   // xyz loop centre, w loop radius R
@@ -47,6 +55,7 @@ void Place1(uint i)
     uint s = Pcg(i * 9781u + 0x9e3779b9u);
     float u = Rnd(s), v = Rnd(s), dk = Rnd(s), sz = Rnd(s), sp = Rnd(s), seed = Rnd(s);
     float w1 = Rnd(s), w2 = Rnd(s), tr = Rnd(s), thin = Rnd(s);
+    float hJit = Rnd(s), hLift = Rnd(s);
     float3 axis = float3(Rnd(s), Rnd(s), Rnd(s)) * 2.0 - 1.0;
 
     float depth = lerp(_Band.x, _Band.y, pow(dk, _Band.z));
@@ -65,7 +74,8 @@ void Place1(uint i)
     float t = _Phase.w;
     float lane = max(_VesselA.w - depth, 1.0);
     float phi = _CamTube.x + relPhi * _Window.x;
-    float theta = _CamTube.y + relTheta * _Window.y + sin(t * (0.2 + 0.3 * w1) + seed * 40.0) * _Band.w / lane;
+    float thetaBase = _CamTube.y + relTheta * _Window.y;
+    float theta = thetaBase + sin(t * (0.2 + 0.3 * w1) + seed * 40.0) * _Band.w / lane;
     float S = phi * R + _VesselE2.w;
     float a = _RadiusTex.SampleLevel(sampler_RadiusTex, float2(S / L, 0.5), 0).r;
     float r = a - depth + sin(t * (0.25 + 0.3 * w2) + seed * 23.0) * _Band.w;
@@ -74,17 +84,132 @@ void Place1(uint i)
     sincos(phi, sp_, cp);
     sincos(theta, st, ct);
     float3 radial = _VesselE1.xyz * cp + _VesselE2.xyz * sp_;
-    float3 p = _VesselC.xyz + radial * (R + r * ct) + _VesselA.xyz * (r * st);
+    float3 pStream = _VesselC.xyz + radial * (R + r * ct) + _VesselA.xyz * (r * st);
+
+    // Exact wall-relative downstream speed of this stream platelet.
+    float vS = max(8.0, R * (n * _Window.x / max(_Window.z, 1.0) + _Flow.x));
+
+    int nBreach = min(_BreachCount, MAX_BREACHES);
+    int caughtB = -1, nearFreeB = -1;
+    float bestCaughtDS = -1e9, caughtLatDist = 0.0, caughtCrossAge = 0.0, caughtClotEnd = 1.0, caughtApproach = 360.0;
+    float bestFreeDist = 320.0;
+
+    for (int b = 0; b < nBreach; b++)
+    {
+        float4 bp = _BreachPos[b], bn = _BreachNormal[b], bs = _BreachState[b], bt = _BreachTiming[b];
+        if (bp.w <= 0.1 || bs.x <= 0.001) continue;
+        float3 camToB = bp.xyz - _CameraPos.xyz;
+        if (dot(camToB, camToB) > 3800.0 * 3800.0) continue;
+
+        float dPhi = (frac((phi - bt.x) / _Window.x + 0.5) - 0.5) * _Window.x;
+        float dS = dPhi * R;
+        float dTheta = (frac((thetaBase - bt.y) / _Window.y + 0.5) - 0.5) * _Window.y;
+        float bS = bt.x * R + _VesselE2.w;
+        float bA = _RadiusTex.SampleLevel(sampler_RadiusTex, float2(frac(bS / L), 0.5), 0).r;
+        float latDist = dTheta * max(bA, 200.0);
+
+        float captureW = (130.0 + 3.2 * bp.w) * lerp(0.90, 1.10, hJit);
+        float approachDist = 360.0 + bp.w * 2.5;
+        float crossAge = bt.z - dS / vS;
+        float clotEndAge = max(bt.w, 1.5);
+
+        if (abs(latDist) < captureW && crossAge >= 0.65 && crossAge <= clotEndAge && dS >= -approachDist && dS < 3200.0)
+        {
+            if (dS > bestCaughtDS)
+            {
+                bestCaughtDS = dS;
+                caughtB = b;
+                caughtLatDist = latDist;
+                caughtCrossAge = crossAge;
+                caughtClotEnd = clotEndAge;
+                caughtApproach = approachDist;
+            }
+        }
+        else if (bs.z < 0.98 && bs.w > 0.01)
+        {
+            float distB = distance(bp.xyz, pStream);
+            if (distB < bestFreeDist) { bestFreeDist = distB; nearFreeB = b; }
+        }
+    }
+
+    float3 p = pStream;
+    float sizeScale = 1.0, spinScale = 1.0, extraFade = 1.0, caughtWeight = 0.0;
+    float winEdgeFade = 1.0 - smoothstep(0.4, 0.5, max(abs(relPhi), abs(relTheta)));
+
+    if (caughtB >= 0)
+    {
+        float4 bp = _BreachPos[caughtB], bn = _BreachNormal[caughtB], bs = _BreachState[caughtB], bt = _BreachTiming[caughtB];
+        float bR = bp.w, rup = bs.x, heal01 = bs.z, bAge = bt.z;
+
+        float uArr = saturate((caughtCrossAge - 0.65) / max(caughtClotEnd - 0.65, 0.5));
+        float rFrac = sqrt(saturate(1.0 - uArr));
+        float smoothHeal = heal01 * heal01 * (3.0 - 2.0 * heal01);
+        float wallFront = lerp(1.14, -0.12, smoothHeal);
+        float lifeKeep = 1.0 - smoothstep(wallFront - 0.08, wallFront + 0.08, rFrac);
+
+        float healStart = 0.65 + (caughtClotEnd - 0.65) * 0.65;
+        float healDur = 11.0 + 0.14 * bR;
+        float refill01 = saturate((bAge - (healStart + healDur)) / 3.0);
+
+        if (lifeKeep <= 0.002)
+        {
+            if (refill01 <= 0.002) return;
+            extraFade = refill01;
+        }
+        else
+        {
+            float3 bN = normalize(bn.xyz + float3(0.0, 1e-4, 0.0));
+            float3 rawAlong = cross(_VesselA.xyz, bp.xyz - _VesselC.xyz);
+            float3 t1 = rawAlong - bN * dot(rawAlong, bN);
+            t1 = dot(t1, t1) > 1e-6 ? normalize(t1)
+                                     : (abs(bN.y) < 0.9 ? normalize(cross(bN, float3(0.0, 1.0, 0.0)))
+                                                        : normalize(cross(bN, float3(1.0, 0.0, 0.0))));
+            float3 t2 = cross(t1, bN);
+
+            float sideSign = caughtLatDist >= 0.0 ? 1.0 : -1.0;
+            float halfAng = frac(seed * 1.731 + hJit * 0.618034) * 3.14159265;
+            float dirAlong = -cos(halfAng), dirAround = sideSign * sin(halfAng);
+            float ang = atan2(dirAround, dirAlong);
+            float jag = 1.0 + 0.11 * sin(ang * 5.0 + bR * 1.37) + 0.06 * cos(ang * 9.0 - bR * 2.19);
+            float radM = bR * rup * clamp(rFrac + (hLift - 0.5) * 0.055, 0.015, 1.03) * jag;
+            float normBase = lerp(-2.0, 5.0, rFrac) + (hLift - 0.5) * 3.0 - 7.5 * (1.0 - lifeKeep);
+            float3 dockPos = bp.xyz + (t1 * dirAlong + t2 * dirAround) * radM + bN * normBase;
+
+            float uApp = bestCaughtDS >= 0.0 ? 1.0 : saturate(1.0 + bestCaughtDS / caughtApproach);
+            float rupRamp = smoothstep(0.0, 0.25, rup);
+            float w = uApp * uApp * (3.0 - 2.0 * uApp) * rupRamp;
+            float arc = sin(3.14159265 * uApp) * rupRamp;
+            float rimBypass = sideSign * arc * bR * 0.45 * smoothstep(1.1, 2.9, halfAng);
+
+            p = lerp(pStream, dockPos, w) + bN * (arc * (12.0 + 18.0 * hLift)) + t2 * rimBypass;
+            sizeScale = lerp(1.0, lerp(1.75, 2.15, sz) * clamp(sqrt(bR / 42.0), 0.95, 1.35) * (0.3 + 0.7 * lifeKeep), w);
+            spinScale = lerp(1.0 + 0.9 * arc, 0.06, w);
+            winEdgeFade = lerp(winEdgeFade, 1.0, w);
+            extraFade = lifeKeep;
+            caughtWeight = w;
+        }
+    }
+    else if (nearFreeB >= 0)
+    {
+        float4 bp = _BreachPos[nearFreeB], bn = _BreachNormal[nearFreeB], bs = _BreachState[nearFreeB];
+        float3 bN = normalize(bn.xyz + float3(0.0, 1e-4, 0.0));
+        float3 throat = bp.xyz - bN * (bn.w * 0.65 + 6.0);
+        float3 pullVec = throat - pStream;
+        float pullLen = length(pullVec);
+        if (pullLen > 1e-3)
+            p += (pullVec / pullLen) * (28.0 * bs.w * pow(saturate(1.0 - bestFreeDist / 320.0), 1.6));
+    }
 
     // Fades: exactly FarField.compute's (edge of reach, least pixels, distance thinning), so platelets go the way
     // every other far object does; times the window's edges (past the reach anyway; hides the wrap).
     float d = distance(p, _CameraPos.xyz);
-    float fade = (1.0 - smoothstep(0.4, 0.5, max(abs(relPhi), abs(relTheta)))) * saturate((_Range.x - d) / max(_Range.w, 1.0));
+    float fade = winEdgeFade * saturate((_Range.x - d) / max(_Range.w, 1.0)) * extraFade;
     float keep = lerp(1.0, _Thin.z, smoothstep(0.0, 1.0, saturate((d - _Thin.x) * _Thin.y)));
+    keep = lerp(keep, 1.0, caughtWeight);
     fade *= saturate((keep + _Thin.w - thin) / max(_Thin.w, 1e-3));
     if (fade <= 0.0) return;
 
-    float size = lerp(_Shape.x, _Shape.y, sz * sz);
+    float size = lerp(_Shape.x, _Shape.y, sz * sz) * sizeScale;
     float reach = size * _Tumble.z;
     for (int k = 0; k < 6; k++)
         if (dot(_Planes[k].xyz, p) + _Planes[k].w < -reach) return;
@@ -93,7 +218,7 @@ void Place1(uint i)
     if (fade <= 0.0) return;
 
     // Tumbling about its own axis.
-    float angle = t * lerp(_Tumble.x, _Tumble.y, tr) + seed * 6.2831853;
+    float angle = t * lerp(_Tumble.x, _Tumble.y, tr) * spinScale + seed * 6.2831853;
     float sa, ca;
     sincos(angle * 0.5, sa, ca);
     float4 q = float4(normalize(axis + float3(0.0, 1e-3, 0.0)) * sa, ca);

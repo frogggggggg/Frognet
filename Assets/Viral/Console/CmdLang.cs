@@ -5,26 +5,20 @@ using System.Text;
 using UnityEngine;
 
 /// <summary>
-/// The command line's language (CommandLine.cs types it, CmdWorld.cs says what the game's things are). Minecraft-simple,
-/// MATLAB-like: everything is a value, and a list shrinks by dots.
+/// The command line's language (CommandLine.cs types it; the game plugs in through <see cref="World"/> and the
+/// registries). Minecraft-simple, MATLAB-like: everything is a value, and a list shrinks by dots.
 /// <code>
-///   all                          everything
-///   all.redbloodcell             a kind: only those
-///   all.(dist &lt; 20)             a condition per element (its properties, index, it)
-///   all.mix.(index &lt; 5)         five at random (also .random(5), .nearest(3), .first, .sort(dist))
-///   all.cell.pos                 each one's pos (a list); arithmetic runs elementwise
-///   me.pos += me.forward*10      change a property (=, +=, -=, *=, /=)
-///   me.inventory += 50*glucose   a collection: += puts in, -= takes out
-///   all.cell.kill                a verb, done to each
-///   x = all.cell.nearest; x.print     variables live for the session
+///   all.redbloodcell             a kind: only those          all.(dist &lt; 20)   a condition per element
+///   all.mix.(index &lt; 5)         five at random              all.cell.pos       each one's pos (a list)
+///   me.pos += me.forward*10      change a property           me.inventory += 2*glucose    a collection
+///   all.cell.kill                a verb, done to each        x = all.cell.nearest; x.print   variables
 /// </code>
-/// Game-agnostic: properties (<see cref="Prop"/>), verbs, kinds, words and functions are registered from outside.
-/// Autocomplete (<see cref="Complete"/>) and the live preview (<see cref="Preview"/>) evaluate with <see cref="Env.dry"/>
-/// set: verbs, assignments and spawns report what they would do and do nothing.
+/// Completion (<see cref="Complete"/>) and the live preview (<see cref="Preview"/>) evaluate with <see cref="Env.dry"/>:
+/// verbs, assignments and spawns say what they would do and do nothing. Notes: Console/CLAUDE.md.
 /// </summary>
 public static class Cmd
 {
-    // ================= values =================
+    // ================= values and what the world registers =================
 
     /// <summary>A list (all, all.cell, all.cell.pos...).</summary>
     public sealed class Many : List<object>
@@ -47,48 +41,51 @@ public static class Cmd
 
     public enum Tone { Info, Result, Error, Echo }
 
-    // ================= what the world registers =================
-
-    /// <summary>A property of some values (things' pos, a vector's x). Several can share a name (on different values).</summary>
+    /// <summary>A property of some values (things' pos, a vector's x); several can share a name on different values.
+    /// A collection has add / remove (+= puts in, -= takes out; each returns a report).</summary>
     public sealed class Prop
     {
         public string name, help;
-        public Func<object, bool> on;              // which values have it
+        public Func<object, bool> on;
         public Func<object, object> get;
-        public Action<object, object> set;         // null: read only
-        public Func<object, object, string> add;    // a collection: += puts a value in (returns a report)
-        public Func<object, object, string> remove; // -= takes it out
+        public Action<object, object> set; // null: read only
+        public Func<object, object, string> add, remove;
     }
 
-    /// <summary>Something done to each thing of a list (all.cell.kill).</summary>
+    /// <summary>Something done to each thing of a list (all.cell.kill). run: true if it happened.</summary>
     public sealed class Verb
     {
         public string name, help, done; // done: "killed"
-        public Func<object, bool> on;
-        public Func<object, bool> run;  // true: it happened
+        public Func<object, bool> on, run;
     }
 
-    /// <summary>An operation on a whole list (all.mix, all.random(5)). A single value is a list of one.</summary>
+    /// <summary>An operation on a whole list (all.mix, all.random(5)); a single value is a list of one. perElement: its
+    /// arguments are evaluated once per element, like .( ); needsArgs: completion adds "(".</summary>
     public sealed class ListOp
     {
-        public string name, help, args; // args as shown: "", "(n)", "(key)"
-        public bool needsArgs;          // completion adds "("
-        public bool perElement;         // its arguments are evaluated once per element, like .( )
+        public string name, help, args;
+        public bool needsArgs, perElement;
         public Func<Env, Many, Node[], object> run;
     }
 
-    public sealed class Fn
+    public sealed class Fn { public string name, help, args; public Func<Env, object[], object> run; }
+    public sealed class Word { public string name, help; public Func<Env, object> get; }
+
+    /// <summary>What a game plugs in: kinds ("tags": whether a value is one, every kind it is, every kind there is so
+    /// all.whitebloodcell with none about is an empty list), its values' names, one-line descriptions, positions, and
+    /// extra operators (2*glucose; null when not handled). Override what the game has.</summary>
+    public class World
     {
-        public string name, help, args;
-        public Func<Env, object[], object> run;
+        public virtual bool Is(object v, string kind) => false;
+        public virtual IEnumerable<string> KindsOf(object v) => Array.Empty<string>();
+        public virtual ICollection<string> Kinds => Array.Empty<string>();
+        public virtual string KindName(object v) => null;
+        public virtual string Describe(object v) => null;
+        public virtual Vector3? Position(object v) => null;
+        public virtual object Operate(string op, object a, object b) => null;
     }
 
-    public sealed class Word
-    {
-        public string name, help;
-        public Func<Env, object> get;
-    }
-
+    public static World W = new World();
     public static readonly Dictionary<string, Word> Words = new Dictionary<string, Word>(StringComparer.OrdinalIgnoreCase);
     public static readonly Dictionary<string, Fn> Fns = new Dictionary<string, Fn>(StringComparer.OrdinalIgnoreCase);
     public static readonly Dictionary<string, ListOp> ListOps = new Dictionary<string, ListOp>(StringComparer.OrdinalIgnoreCase);
@@ -96,18 +93,16 @@ public static class Cmd
     public static readonly List<Prop> Props = new List<Prop>();
     /// <summary>The player's variables (x = all.cell), kept for the session.</summary>
     public static readonly Dictionary<string, object> Vars = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+    static bool s_core;
+    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+    static void ResetStatics()
+    {
+        Words.Clear(); Fns.Clear(); ListOps.Clear(); Verbs.Clear(); Props.Clear(); Vars.Clear();
+        W = new World();
+        s_core = false;
+    }
 
-    /// <summary>Kinds ("tags"): whether a value is one (a thing tagged redbloodcell), every kind it is, every kind
-    /// there is (so all.whitebloodcell with none about is an empty list, not an error), its main one (summaries).</summary>
-    public static Func<object, string, bool> Is = (v, kind) => false;
-    public static Func<object, IEnumerable<string>> KindsOf = v => Array.Empty<string>();
-    public static Func<string, bool> IsKind = kind => false;
-    public static Func<IEnumerable<string>> AllKinds = () => Array.Empty<string>();
-    public static Func<object, string> KindName = v => null;
-    /// <summary>One line for a value when printed (null: the default).</summary>
-    public static Func<object, string> Describe = v => null;
-    /// <summary>Extra binary operators (50*glucose): return null when not handled.</summary>
-    public static readonly List<Func<string, object, object, object>> Operators = new List<Func<string, object, object, object>>();
+    static bool IsKind(string k) => W.Kinds.Contains(k);
 
     /// <summary>One run of a command: dry (preview / completion: nothing happens), where output goes.</summary>
     public sealed class Env
@@ -137,12 +132,7 @@ public static class Cmd
         }
     }
 
-    internal sealed class Scope
-    {
-        public object it;
-        public int index;
-        public Scope up;
-    }
+    internal sealed class Scope { public object it; public int index; public Scope up; }
 
     // ================= running =================
 
@@ -150,9 +140,8 @@ public static class Cmd
     public static object Run(string line, Env e)
     {
         EnsureCore();
-        List<Node> program = new Parser(line).Program();
         object last = null;
-        foreach (Node statement in program)
+        foreach (Node statement in new Parser(line).Program())
         {
             e.reported = false;
             e.note = null;
@@ -161,28 +150,14 @@ public static class Cmd
         return last;
     }
 
-    /// <summary>What the line would do or be, without doing it (the console's live preview). Null: nothing to say.</summary>
+    /// <summary>What the line would do or be, without doing it (the live preview). Null: nothing to say.</summary>
     public static string Preview(string line, out bool bad)
     {
         bad = false;
         if (string.IsNullOrWhiteSpace(line)) return null;
-        EnsureCore();
         var e = new Env { dry = true };
-        string said = null;
-        try
-        {
-            List<Node> program = new Parser(line).Program();
-            foreach (Node statement in program)
-            {
-                e.reported = false;
-                e.note = null;
-                object v = Statement(statement, line, e);
-                said = e.reported ? e.note : "= " + Summary(v);
-            }
-        }
-        catch (Error err) { bad = true; return err.Message; }
+        try { Run(line, e); return e.reported ? e.note : null; } // every statement Says what it is / would do
         catch (Exception err) { bad = true; return err.Message; }
-        return said;
     }
 
     static object Statement(Node statement, string src, Env e)
@@ -208,30 +183,17 @@ public static class Cmd
     // ================= lexer =================
 
     enum Tk { Num, Str, Id, Op, End }
-
-    struct Token
-    {
-        public Tk kind;
-        public string text;
-        public float num;
-        public int at, end;
-    }
+    struct Token { public Tk kind; public string text; public float num; public int at, end; }
 
     static readonly string[] Ops2 = { "+=", "-=", "*=", "/=", "==", "!=", "<=", ">=", "&&", "||" };
     const string Ops1 = "+-*/%<>=!()[],.|;";
 
     static bool IsWordStart(char c) => char.IsLetter(c) || c == '_';
     static bool IsWordChar(char c) => char.IsLetterOrDigit(c) || c == '_';
-
-    static int ReadWord(string s, int i)
-    {
-        while (i < s.Length && IsWordChar(s[i])) i++;
-        return i;
-    }
+    static int ReadWord(string s, int i) { while (i < s.Length && IsWordChar(s[i])) i++; return i; }
 
     // "dna-kill" is one word when a word by that name exists (otherwise '-' is a minus: pos-me.pos).
     static bool IsHyphenWord(string w) => w.IndexOf('-') > 0 && Words.ContainsKey(w);
-
     static bool IsHyphenPrefix(string w)
     {
         foreach (string k in Words.Keys)
@@ -242,31 +204,23 @@ public static class Cmd
     static List<Token> Lex(string s)
     {
         var list = new List<Token>();
-        int i = 0;
-        while (true)
+        void Add(Tk kind, string text, int at, int end, float num = 0f) => list.Add(new Token { kind = kind, text = text, at = at, end = end, num = num });
+        for (int i = 0; ; )
         {
             while (i < s.Length && char.IsWhiteSpace(s[i])) i++;
-            if (i >= s.Length)
-            {
-                list.Add(new Token { kind = Tk.End, text = "", at = i, end = i });
-                return list;
-            }
+            if (i >= s.Length) { Add(Tk.End, "", i, i); return list; }
             char c = s[i];
             int start = i;
             if (char.IsDigit(c) || c == '.' && i + 1 < s.Length && char.IsDigit(s[i + 1]))
             {
                 bool dot = false;
                 while (i < s.Length && (char.IsDigit(s[i]) || !dot && s[i] == '.' && i + 1 < s.Length && char.IsDigit(s[i + 1])))
-                {
-                    if (s[i] == '.') dot = true;
-                    i++;
-                }
+                    dot |= s[i++] == '.';
                 string raw = s.Substring(start, i - start);
                 if (!float.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out float v)) throw new Error($"'{raw}' isn't a number");
-                list.Add(new Token { kind = Tk.Num, text = raw, num = v, at = start, end = i });
-                continue;
+                Add(Tk.Num, raw, start, i, v);
             }
-            if (IsWordStart(c))
+            else if (IsWordStart(c))
             {
                 i = ReadWord(s, i);
                 while (i + 1 < s.Length && s[i] == '-' && IsWordStart(s[i + 1]))
@@ -275,31 +229,17 @@ public static class Cmd
                     if (!IsHyphenWord(s.Substring(start, j - start))) break;
                     i = j;
                 }
-                list.Add(new Token { kind = Tk.Id, text = s.Substring(start, i - start), at = start, end = i });
-                continue;
+                Add(Tk.Id, s.Substring(start, i - start), start, i);
             }
-            if (c == '"' || c == '\'')
+            else if (c == '"' || c == '\'')
             {
-                int close = s.IndexOf(c, i + 1);
-                int stop = close < 0 ? s.Length : close;
-                list.Add(new Token { kind = Tk.Str, text = s.Substring(i + 1, stop - i - 1), at = start, end = Math.Min(s.Length, stop + 1) });
+                int close = s.IndexOf(c, i + 1), stop = close < 0 ? s.Length : close;
                 i = Math.Min(s.Length, stop + 1);
-                continue;
+                Add(Tk.Str, s.Substring(start + 1, stop - start - 1), start, i);
             }
-            string two = i + 1 < s.Length ? s.Substring(i, 2) : null;
-            if (two != null && Array.IndexOf(Ops2, two) >= 0)
-            {
-                list.Add(new Token { kind = Tk.Op, text = two, at = start, end = i + 2 });
-                i += 2;
-                continue;
-            }
-            if (Ops1.IndexOf(c) >= 0)
-            {
-                list.Add(new Token { kind = Tk.Op, text = c.ToString(), at = start, end = i + 1 });
-                i++;
-                continue;
-            }
-            throw new Error($"unexpected '{c}'");
+            else if (i + 1 < s.Length && Array.IndexOf(Ops2, s.Substring(i, 2)) >= 0) { Add(Tk.Op, s.Substring(i, 2), start, i + 2); i += 2; }
+            else if (Ops1.IndexOf(c) >= 0) { Add(Tk.Op, c.ToString(), start, i + 1); i++; }
+            else throw new Error($"unexpected '{c}'");
         }
     }
 
@@ -324,32 +264,14 @@ public static class Cmd
     {
         readonly List<Token> _t;
         int _i;
-
         public Parser(string src) { _t = Lex(src ?? ""); }
 
         Token Peek => _t[_i];
         int End => _t[Math.Max(0, _i - 1)].end;
         bool IsOp(string op) => Peek.kind == Tk.Op && Peek.text == op;
-
-        bool Eat(string op)
-        {
-            if (!IsOp(op)) return false;
-            _i++;
-            return true;
-        }
-
-        bool EatWord(string w)
-        {
-            if (Peek.kind != Tk.Id || !string.Equals(Peek.text, w, StringComparison.OrdinalIgnoreCase)) return false;
-            _i++;
-            return true;
-        }
-
-        void Expect(string op)
-        {
-            if (!Eat(op)) throw new Error(Peek.kind == Tk.End ? $"missing '{op}'" : $"expected '{op}' before '{Peek.text}'");
-        }
-
+        bool Eat(string op) { if (!IsOp(op)) return false; _i++; return true; }
+        bool EatWord(string w) { if (Peek.kind != Tk.Id || !Eq(Peek.text, w)) return false; _i++; return true; }
+        void Expect(string op) { if (!Eat(op)) throw new Error(Peek.kind == Tk.End ? $"missing '{op}'" : $"expected '{op}' before '{Peek.text}'"); }
         Error Unexpected() => new Error(Peek.kind == Tk.End ? "the line ends early" : $"unexpected '{Peek.text}'");
 
         public List<Node> Program()
@@ -366,72 +288,45 @@ public static class Cmd
 
         public Node Expression()
         {
-            Node n = Or();
+            Node n = Level(0);
             if (Peek.kind != Tk.End) throw Unexpected();
             return n;
         }
 
+        static readonly string[] SetOps = { "=", "+=", "-=", "*=", "/=" };
+        // Binary operators, loosest first; a level's second entry may also be a word (or, and).
+        static readonly string[][] Levels =
+        {
+            new[] { "||", "or" }, new[] { "&&", "and" }, new[] { "<", ">", "<=", ">=", "==", "!=" }, new[] { "+", "-" }, new[] { "*", "/", "%" },
+        };
+        const int Sums = 3; // the + - level (inside | |, which isn't an operator there)
+
         Node Statement()
         {
-            Node target = Or();
-            if (Peek.kind == Tk.Op && (Peek.text == "=" || Peek.text == "+=" || Peek.text == "-=" || Peek.text == "*=" || Peek.text == "/="))
+            Node target = Level(0);
+            if (Peek.kind != Tk.Op || Array.IndexOf(SetOps, Peek.text) < 0) return target;
+            string op = Peek.text;
+            _i++;
+            Node value = Level(0);
+            return new SetN { target = target, op = op, value = value, at = target.at, end = value.end };
+        }
+
+        string OpAt(int l)
+        {
+            Token t = Peek;
+            if (t.kind == Tk.Op && Array.IndexOf(Levels[l], t.text) >= 0) return t.text;
+            return l < 2 && t.kind == Tk.Id && Eq(t.text, Levels[l][1]) ? Levels[l][0] : null;
+        }
+
+        Node Level(int l)
+        {
+            if (l == Levels.Length) return Unary();
+            Node a = Level(l + 1);
+            for (string op; (op = OpAt(l)) != null; )
             {
-                string op = Peek.text;
                 _i++;
-                Node value = Or();
-                return new SetN { target = target, op = op, value = value, at = target.at, end = value.end };
-            }
-            return target;
-        }
-
-        Node Bin(string op, Node a, Node b) => new BinN { op = op, a = a, b = b, at = a.at, end = b.end };
-
-        Node Or()
-        {
-            Node a = And();
-            while (Eat("||") || EatWord("or")) a = Bin("||", a, And());
-            return a;
-        }
-
-        Node And()
-        {
-            Node a = Compare();
-            while (Eat("&&") || EatWord("and")) a = Bin("&&", a, Compare());
-            return a;
-        }
-
-        Node Compare()
-        {
-            Node a = Add();
-            while (Peek.kind == Tk.Op && (Peek.text == "<" || Peek.text == ">" || Peek.text == "<=" || Peek.text == ">=" || Peek.text == "==" || Peek.text == "!="))
-            {
-                string op = Peek.text;
-                _i++;
-                a = Bin(op, a, Add());
-            }
-            return a;
-        }
-
-        Node Add()
-        {
-            Node a = Mul();
-            while (Peek.kind == Tk.Op && (Peek.text == "+" || Peek.text == "-"))
-            {
-                string op = Peek.text;
-                _i++;
-                a = Bin(op, a, Mul());
-            }
-            return a;
-        }
-
-        Node Mul()
-        {
-            Node a = Unary();
-            while (Peek.kind == Tk.Op && (Peek.text == "*" || Peek.text == "/" || Peek.text == "%"))
-            {
-                string op = Peek.text;
-                _i++;
-                a = Bin(op, a, Unary());
+                Node b = Level(l + 1);
+                a = new BinN { op = op, a = a, b = b, at = a.at, end = b.end };
             }
             return a;
         }
@@ -439,9 +334,10 @@ public static class Cmd
         Node Unary()
         {
             int at = Peek.at;
-            if (Eat("-")) { Node a = Unary(); return new UnN { op = '-', a = a, at = at, end = a.end }; }
-            if (Eat("!") || EatWord("not")) { Node a = Unary(); return new UnN { op = '!', a = a, at = at, end = a.end }; }
-            return Post();
+            char op = Eat("-") ? '-' : Eat("!") || EatWord("not") ? '!' : '\0';
+            if (op == '\0') return Post();
+            Node a = Unary();
+            return new UnN { op = op, a = a, at = at, end = a.end };
         }
 
         Node Post()
@@ -453,7 +349,7 @@ public static class Cmd
                 {
                     if (Eat("("))
                     {
-                        Node cond = Or();
+                        Node cond = Level(0);
                         if (IsOp("=")) throw new Error("inside .( ) compare with ==, not =");
                         Expect(")");
                         n = new WhereN { target = n, cond = cond, at = n.at, end = End };
@@ -467,7 +363,7 @@ public static class Cmd
                 }
                 else if (Eat("["))
                 {
-                    Node index = Or();
+                    Node index = Level(0);
                     Expect("]");
                     n = new IdxN { target = n, index = index, at = n.at, end = End };
                 }
@@ -501,11 +397,10 @@ public static class Cmd
             }
             if (Eat("("))
             {
-                Node a = Or();
+                Node a = Level(0);
                 if (Eat(","))
                 {
-                    Node b = Or();
-                    Node c = Eat(",") ? Or() : null;
+                    Node b = Level(0), c = Eat(",") ? Level(0) : null;
                     Expect(")");
                     return new VecN { x = a, y = b, z = c, at = t.at, end = End };
                 }
@@ -516,7 +411,7 @@ public static class Cmd
             }
             if (Eat("|"))
             {
-                Node a = Add();
+                Node a = Level(Sums);
                 Expect("|");
                 return new AbsN { inner = a, at = t.at, end = End };
             }
@@ -534,13 +429,10 @@ public static class Cmd
             case NameN nm: return Resolve(nm.name, e);
             case VecN v: return new Vector3(Num(Eval(v.x, e), "x"), Num(Eval(v.y, e), "y"), v.z != null ? Num(Eval(v.z, e), "z") : 0f);
             case AbsN a: return Map(Eval(a.inner, e), Abs);
-            case UnN u:
-                object x = Eval(u.a, e);
-                return u.op == '-' ? Map(x, Negate) : Map(x, y => !Truthy(y));
-            case BinN b:
-                if (b.op == "&&") return Truthy(Eval(b.a, e)) && Truthy(Eval(b.b, e));
-                if (b.op == "||") return Truthy(Eval(b.a, e)) || Truthy(Eval(b.b, e));
-                return Binary(b.op, Eval(b.a, e), Eval(b.b, e));
+            case UnN u: return u.op == '-' ? Map(Eval(u.a, e), Negate) : Map(Eval(u.a, e), y => !Truthy(y));
+            case BinN b when b.op == "&&": return Truthy(Eval(b.a, e)) && Truthy(Eval(b.b, e));
+            case BinN b when b.op == "||": return Truthy(Eval(b.a, e)) || Truthy(Eval(b.b, e));
+            case BinN b: return Binary(b.op, Eval(b.a, e), Eval(b.b, e));
             case DotN d: return Member(Eval(d.target, e), d.name, d.args, e);
             case WhereN w: return Where(AsMany(Eval(w.target, e)), w.cond, e);
             case IdxN i: return Index(Eval(i.target, e), Eval(i.index, e));
@@ -563,7 +455,7 @@ public static class Cmd
         if (Eq(name, "index") || Eq(name, "it")) throw new Error($"'{name}' only means something inside .( ): all.({name} < 5)");
         if (Fns.TryGetValue(name, out Fn f)) throw new Error($"{name} is a function: {name}{f.args}");
         if (IsKind(name)) throw new Error($"'{name}' is a kind: all.{name}");
-        throw new Error(Unknown(name, Candidates(e)));
+        throw new Error(Unknown(name, Candidates()));
     }
 
     // A single value's own member, as a bare name inside .( ): a property, or whether it is a kind.
@@ -573,25 +465,25 @@ public static class Cmd
         if (it == null || it is Many) return false;
         Prop p = PropOf(it, name);
         if (p != null) { value = p.get(it); return true; }
-        if (IsKind(name)) { value = Is(it, name); return true; }
+        if (IsKind(name)) { value = W.Is(it, name); return true; }
         return false;
     }
 
+    // On a list: list op > verb > kind (filter) > each element's property. On one value: property > verb > list op
+    // (as a list of one) > kind.
     static object Member(object v, string name, Node[] args, Env e)
     {
         if (v is Many m)
         {
             if (ListOps.TryGetValue(name, out ListOp op)) return op.run(e, m, args ?? None);
-            if (Verbs.TryGetValue(name, out Verb verb)) { NoArgs(name, args); return Do(verb, m, e); }
+            NoArgs(name, args);
+            if (Verbs.TryGetValue(name, out Verb verb)) return Do(verb, m, e);
+            var each = new Many(m.Count);
             if (IsKind(name))
             {
-                NoArgs(name, args);
-                var kept = new Many();
-                foreach (object x in m) if (Is(x, name)) kept.Add(x);
-                return kept;
+                foreach (object x in m) if (W.Is(x, name)) each.Add(x);
+                return each;
             }
-            NoArgs(name, args);
-            var each = new Many(m.Count);
             bool any = false;
             foreach (object x in m)
             {
@@ -613,31 +505,24 @@ public static class Cmd
         if (prop != null) { NoArgs(name, args); return prop.get(v); }
         if (Verbs.TryGetValue(name, out Verb vb))
         {
-            if (!vb.on(v)) throw new Error($"can't {name} {Describe(v) ?? TypeName(v)}");
+            if (!vb.on(v)) throw new Error($"can't {name} {W.Describe(v) ?? TypeName(v)}");
             NoArgs(name, args);
             Do(vb, new Many { v }, e);
             return v;
         }
         if (ListOps.TryGetValue(name, out ListOp lop)) return lop.run(e, new Many { v }, args ?? None);
-        if (IsKind(name)) return Is(v, name) ? new Many { v } : new Many();
+        if (IsKind(name)) return W.Is(v, name) ? new Many { v } : new Many();
         throw new Error(NoMember(v, name));
     }
 
-    static void NoArgs(string name, Node[] args)
-    {
-        if (args != null) throw new Error($"{name} takes no ( )");
-    }
+    static void NoArgs(string name, Node[] args) { if (args != null) throw new Error($"{name} takes no ( )"); }
 
     static object Do(Verb verb, Many m, Env e)
     {
-        int n = 0;
-        var kinds = new Many();
+        var did = new Many();
         foreach (object x in m)
-        {
-            if (x == null || !verb.on(x)) continue;
-            if (e.dry || verb.run(x)) { n++; kinds.Add(x); }
-        }
-        e.Say(n == 0 ? $"nothing to {verb.name}" : $"{(e.dry ? verb.name : verb.done)} {Counted(kinds)}", Tone.Result);
+            if (x != null && verb.on(x) && (e.dry || verb.run(x))) did.Add(x);
+        e.Say(did.Count == 0 ? $"nothing to {verb.name}" : $"{(e.dry ? verb.name : verb.done)} {Counted(did)}", Tone.Result);
         return m;
     }
 
@@ -649,25 +534,13 @@ public static class Cmd
         return kept;
     }
 
-    /// <summary>Evaluates 'n' with 'it' as the element (its properties are bare names, index is 'i').</summary>
-    public static object Each(Env e, Node n, object it, int i)
+    /// <summary>Evaluates 'n' with 'it' as the element (its properties are bare names, index is 'i'). 'statement':
+    /// 'n' may be an assignment (do's arguments).</summary>
+    public static object Each(Env e, Node n, object it, int i, bool statement = false)
     {
         var s = new Scope { it = it, index = i, up = e.scope };
         e.scope = s;
-        try { return Eval(n, e); }
-        finally { e.scope = s.up; }
-    }
-
-    // Statements (do's arguments) per element.
-    static void EachStatement(Env e, Node n, object it, int i)
-    {
-        var s = new Scope { it = it, index = i, up = e.scope };
-        e.scope = s;
-        try
-        {
-            if (n is SetN set) Write(set.target, set.op, Eval(set.value, e), e);
-            else Eval(n, e);
-        }
+        try { return statement && n is SetN set ? (object)Write(set.target, set.op, Eval(set.value, e), e) : Eval(n, e); }
         finally { e.scope = s.up; }
     }
 
@@ -702,6 +575,8 @@ public static class Cmd
 
     // ================= assignment =================
 
+    static object Apply(string op, object old, object rhs) => op == "=" ? rhs : Binary(op.Substring(0, 1), old, rhs);
+
     // Writes 'op rhs' into a target; returns how many values it changed.
     static int Write(Node target, string op, object rhs, Env e)
     {
@@ -713,11 +588,10 @@ public static class Cmd
                 if (Words.ContainsKey(nm.name) || Fns.ContainsKey(nm.name)) throw new Error($"'{nm.name}' can't be changed (a property of it can: {nm.name}.pos = ...)");
                 bool had = e.TryVar(nm.name, out object old);
                 if (op != "=" && !had) throw new Error($"'{nm.name}' has no value yet ({nm.name} = ... first)");
-                object value = op == "=" ? rhs : Binary(op.Substring(0, 1), old, rhs);
                 e.lastOld = old;
-                e.lastNew = value;
-                if (e.dry) (e.dryVars ??= new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase))[nm.name] = value;
-                else Vars[nm.name] = value;
+                e.lastNew = Apply(op, old, rhs);
+                if (e.dry) (e.dryVars ??= new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase))[nm.name] = e.lastNew;
+                else Vars[nm.name] = e.lastNew;
                 return 1;
             case DotN d when d.args == null:
                 return SetOn(Eval(d.target, e), d.name, op, rhs, e, d.target);
@@ -732,26 +606,27 @@ public static class Cmd
         if (b is Many m)
         {
             if (m.Count == 0) return 0;
-            if (IsValue(m[0])) return WriteBack(from, Change(m, name, op, rhs, e), e, name);
+            if (IsValue(m[0])) return WriteBack(from, Change(m, name, op, rhs), e, name);
+            bool collection = IsCollection(m[0], name);
             var r = rhs as Many;
-            bool paired = r != null && r.Count == m.Count && !IsCollection(m[0], name);
-            if (r != null && !paired && !IsCollection(m[0], name)) throw new Error($"{m.Count} values on the left, {r.Count} on the right");
+            if (r != null && r.Count != m.Count && !collection) throw new Error($"{m.Count} values on the left, {r.Count} on the right");
+            bool paired = r != null && !collection;
             int n = 0;
             for (int i = 0; i < m.Count; i++) n += SetOn(m[i], name, op, paired ? r[i] : rhs, e, null);
             return n;
         }
-        if (IsValue(b)) return WriteBack(from, Change(b, name, op, rhs, e), e, name);
+        if (IsValue(b)) return WriteBack(from, Change(b, name, op, rhs), e, name);
         Prop p = PropOf(b, name) ?? throw new Error(NoMember(b, name));
-        if ((op == "+=" || op == "-=") && (op == "+=" ? p.add : p.remove) != null)
+        Func<object, object, string> put = op == "+=" ? p.add : op == "-=" ? p.remove : null;
+        if (put != null)
         {
-            Func<object, object, string> f = op == "+=" ? p.add : p.remove;
             if (e.dry) { e.Say($"{name} {op} {Summary(rhs)}"); return 1; }
             // Each report once, with a count: "+dna KIL-1 x5".
             var reports = new List<string>();
             var counts = new Dictionary<string, int>();
-            foreach (object item in rhs is Many items ? items : new Many { rhs })
+            foreach (object item in rhs as Many ?? new Many { rhs })
             {
-                string r = f(b, item);
+                string r = put(b, item);
                 if (string.IsNullOrEmpty(r)) continue;
                 if (counts.TryGetValue(r, out int c)) counts[r] = c + 1;
                 else { counts[r] = 1; reports.Add(r); }
@@ -762,65 +637,48 @@ public static class Cmd
             return 1;
         }
         if (p.set == null) throw new Error($"{name} can only be read" + (p.add != null ? $" (put in with {name} +=, take out with -=)" : ""));
-        object before = p.get(b);
-        object value = op == "=" ? rhs : Binary(op.Substring(0, 1), before, rhs);
-        e.lastOld = before;
-        e.lastNew = value;
-        if (!e.dry) p.set(b, value);
+        e.lastOld = p.get(b);
+        e.lastNew = Apply(op, e.lastOld, rhs);
+        if (!e.dry) p.set(b, e.lastNew);
         return 1;
     }
 
     // A vector's x (or a list of vectors'): the changed value goes back into what it came from (me.pos.y += 5).
-    static int WriteBack(Node from, object changed, Env e, string name)
-    {
-        if (from == null) throw new Error($"can't change {name} here");
-        return Write(from, "=", changed, e);
-    }
+    static int WriteBack(Node from, object changed, Env e, string name) =>
+        from != null ? Write(from, "=", changed, e) : throw new Error($"can't change {name} here");
 
-    static object Change(object v, string name, string op, object rhs, Env e)
+    static object Change(object v, string name, string op, object rhs)
     {
         if (v is Many m)
         {
             var r = rhs as Many;
             if (r != null && r.Count != m.Count) throw new Error($"{m.Count} values on the left, {r.Count} on the right");
             var result = new Many(m.Count);
-            for (int i = 0; i < m.Count; i++) result.Add(Change(m[i], name, op, r != null ? r[i] : rhs, e));
+            for (int i = 0; i < m.Count; i++) result.Add(Change(m[i], name, op, r != null ? r[i] : rhs));
             return result;
         }
         if (v is Vector3 vec)
         {
             int k = Eq(name, "x") ? 0 : Eq(name, "y") ? 1 : Eq(name, "z") ? 2 : -1;
-            if (k >= 0)
-            {
-                vec[k] = Num(op == "=" ? rhs : Binary(op.Substring(0, 1), vec[k], rhs), name);
-                return vec;
-            }
+            if (k >= 0) { vec[k] = Num(Apply(op, vec[k], rhs), name); return vec; }
             if (Eq(name, "len"))
             {
-                float len = Num(op == "=" ? rhs : Binary(op.Substring(0, 1), vec.magnitude, rhs), name);
+                float len = Num(Apply(op, vec.magnitude, rhs), name);
                 return vec.sqrMagnitude > 1e-12f ? vec.normalized * len : vec;
             }
         }
         throw new Error($"can't change {name} of {TypeName(v)}");
     }
 
-    static bool IsCollection(object v, string name)
-    {
-        Prop p = PropOf(v, name);
-        return p != null && (p.add != null || p.remove != null);
-    }
+    static bool IsCollection(object v, string name) => PropOf(v, name) is Prop p && (p.add != null || p.remove != null);
 
     // ================= operators =================
 
     static object Binary(string op, object a, object b)
     {
-        foreach (Func<string, object, object, object> f in Operators) // the world's first: 50*glucose scales, not repeats
-        {
-            object r = f(op, a, b);
-            if (r != null) return r;
-        }
-        // Lists of things (not numbers): + joins, - removes, * n repeats (dna.kill*5, all.cell - all.redbloodcell).
-        if (op == "+" && IsItems(a) && IsItems(b)) { Many r = AsMany(a); var j = new Many(r); j.AddRange(AsMany(b)); return j; }
+        if (W.Operate(op, a, b) is object w) return w; // the world's first: 2*glucose scales, not repeats
+        // Items (not numbers): + joins, - removes, * n repeats (dna.kill*5, all.cell - all.redbloodcell).
+        if (op == "+" && IsItems(a) && IsItems(b)) { var j = new Many(AsMany(a)); j.AddRange(AsMany(b)); return j; }
         if (op == "-" && IsItems(a) && IsItems(b))
         {
             var drop = new HashSet<object>(AsMany(b));
@@ -835,11 +693,10 @@ public static class Cmd
             if (times < 0f || Mathf.Abs(times - Mathf.Round(times)) > 1e-4f) throw new Error($"repeat a whole number of times, not {F(times)}");
             if (times > 1000f) throw new Error("at most 1000 copies");
             var r = new Many();
-            for (int i = 0; i < (int)Mathf.Round(times); i++)
-                if (item is Many m) r.AddRange(m); else r.Add(item);
+            for (int i = 0; i < (int)Mathf.Round(times); i++) r.AddRange(AsMany(item));
             return r;
         }
-        if (a is Many || b is Many)
+        if (a is Many || b is Many) // broadcast
         {
             var la = a as Many;
             var lb = b as Many;
@@ -897,11 +754,7 @@ public static class Cmd
         return true;
     }
 
-    static float Mod(float a, float b)
-    {
-        if (b == 0f) throw new Error("divide by zero");
-        return a - b * Mathf.Floor(a / b);
-    }
+    static float Mod(float a, float b) => b != 0f ? a - b * Mathf.Floor(a / b) : throw new Error("divide by zero");
 
     static object Map(object v, Func<object, object> f)
     {
@@ -912,16 +765,7 @@ public static class Cmd
     }
 
     static object Abs(object v) => v is Vector3 vec ? vec.magnitude : (object)Mathf.Abs(Num(v, "|x|"));
-
-    static object Negate(object v)
-    {
-        foreach (Func<string, object, object, object> f in Operators)
-        {
-            object r = f("*", v, -1f);
-            if (r != null) return r;
-        }
-        return v is Vector3 vec ? -vec : (object)-Num(v, "-x");
-    }
+    static object Negate(object v) => W.Operate("*", v, -1f) ?? (v is Vector3 vec ? -vec : (object)-Num(v, "-x"));
 
     public static bool Truthy(object v) => v switch
     {
@@ -941,41 +785,30 @@ public static class Cmd
             return (a is float || a is bool) && (b is float || b is bool) && Mathf.Abs(Num(a, "") - Num(b, "")) < 1e-5f;
         if (a is Vector3 va && b is Vector3 vb) return (va - vb).sqrMagnitude < 1e-8f;
         if (a is string sa && b is string sb) return string.Equals(sa, sb, StringComparison.OrdinalIgnoreCase);
-        if (a is string ka && !(b is string)) return Is(b, ka);
-        if (b is string kb && !(a is string)) return Is(a, kb);
+        if (a is string ka) return W.Is(b, ka);
+        if (b is string kb) return W.Is(a, kb);
         return Equals(a, b);
     }
 
     // ================= conversions =================
 
-    public static float Num(object v, string what)
+    public static float Num(object v, string what) => v switch
     {
-        switch (v)
-        {
-            case float f: return f;
-            case bool b: return b ? 1f : 0f;
-            case int i: return i;
-            case double d: return (float)d;
-        }
-        throw new Error($"{(string.IsNullOrEmpty(what) ? "that" : what)} should be a number, not {TypeName(v)}");
-    }
+        float f => f,
+        bool b => b ? 1f : 0f,
+        int i => i,
+        double d => (float)d,
+        _ => throw new Error($"{(string.IsNullOrEmpty(what) ? "that" : what)} should be a number, not {TypeName(v)}"),
+    };
 
     public static int Int(object v, string what) => Mathf.RoundToInt(Num(v, what));
 
-    public static Vector3 Vec(object v)
+    public static Vector3 Vec(object v) => v switch
     {
-        switch (v)
-        {
-            case Vector3 vec: return vec;
-            case float f: return new Vector3(f, f, f);
-        }
-        Vector3? p = ToPosition?.Invoke(v);
-        if (p.HasValue) return p.Value;
-        throw new Error($"expected a vector, not {TypeName(v)}");
-    }
-
-    /// <summary>Where a value is when used as a position (a thing: its pos). Set by the world.</summary>
-    public static Func<object, Vector3?> ToPosition;
+        Vector3 vec => vec,
+        float f => new Vector3(f, f, f),
+        _ => W.Position(v) ?? throw new Error($"expected a vector, not {TypeName(v)}"),
+    };
 
     public static Many AsMany(object v) => v as Many ?? (v == null ? new Many() : new Many { v });
 
@@ -990,12 +823,10 @@ public static class Cmd
         Vector3 _ => "a vector",
         Many m => $"a list of {m.Count}",
         Space s => s.name,
-        _ => KindName(v) ?? v.GetType().Name,
+        _ => W.KindName(v) ?? v.GetType().Name,
     };
 
     static bool Eq(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
-
-    // ================= properties =================
 
     public static Prop PropOf(object v, string name)
     {
@@ -1005,17 +836,12 @@ public static class Cmd
         return null;
     }
 
-    static bool IsPropName(string name)
-    {
-        foreach (Prop p in Props) if (Eq(p.name, name)) return true;
-        return false;
-    }
+    static bool IsPropName(string name) => Props.Exists(p => Eq(p.name, name));
 
     // ================= text =================
 
     public static string F(float f) => f.ToString(Mathf.Abs(f) >= 100f ? "0" : "0.##", CultureInfo.InvariantCulture);
     public static string F(Vector3 v) => $"({F(v.x)}, {F(v.y)}, {F(v.z)})";
-
     static string Show(object v) => v is string s ? s : Summary(v);
 
     /// <summary>A value in one line.</summary>
@@ -1031,33 +857,41 @@ public static class Cmd
             case Many m:
                 if (m.Count == 0) return "nothing (empty list)";
                 if (m.Count == 1) return "[" + Summary(m[0]) + "]";
-                if (!IsValue(m[0]) && KindName(m[0]) != null) return Counted(m);
+                if (!IsValue(m[0]) && W.KindName(m[0]) != null) return Counted(m);
                 var sb = new StringBuilder("[");
                 for (int i = 0; i < m.Count && i < 8; i++) sb.Append(i > 0 ? ", " : "").Append(Summary(m[i]));
                 if (m.Count > 8) sb.Append(", ...");
                 return sb.Append("]  (").Append(m.Count).Append(')').ToString();
         }
-        return Describe(v) ?? v.ToString();
+        return W.Describe(v) ?? v.ToString();
     }
 
-    // "12: 10 redbloodcell, 2 whitebloodcell"
-    static string Counted(Many m)
+    // Counts by key, most first: "12 things: 10 redbloodcell, 2 whitebloodcell".
+    static List<KeyValuePair<string, int>> Tally(IEnumerable<string> keys)
     {
-        if (m.Count == 1) return Describe(m[0]) ?? Summary(m[0]);
         var counts = new Dictionary<string, int>();
         var order = new List<string>();
-        foreach (object x in m)
+        foreach (string k in keys)
         {
-            string k = KindName(x) ?? TypeName(x);
             if (!counts.ContainsKey(k)) { counts[k] = 0; order.Add(k); }
             counts[k]++;
         }
-        order.Sort((a, b) => counts[b].CompareTo(counts[a]));
-        if (order.Count == 1) return m.Count + " " + order[0];
-        var sb = new StringBuilder();
-        sb.Append(m.Count).Append(" things: ");
-        for (int i = 0; i < order.Count && i < 5; i++) sb.Append(i > 0 ? ", " : "").Append(counts[order[i]]).Append(' ').Append(order[i]);
-        if (order.Count > 5) sb.Append(", ...");
+        var r = order.ConvertAll(k => new KeyValuePair<string, int>(k, counts[k]));
+        r.Sort((a, b) => b.Value.CompareTo(a.Value));
+        return r;
+    }
+
+    static IEnumerable<string> MainKinds(Many m) { foreach (object x in m) yield return W.KindName(x) ?? TypeName(x); }
+    static IEnumerable<string> AllKindsIn(Many m) { foreach (object x in m) foreach (string k in W.KindsOf(x)) yield return k; }
+
+    static string Counted(Many m)
+    {
+        if (m.Count == 1) return W.Describe(m[0]) ?? Summary(m[0]);
+        List<KeyValuePair<string, int>> t = Tally(MainKinds(m));
+        if (t.Count == 1) return m.Count + " " + t[0].Key;
+        var sb = new StringBuilder().Append(m.Count).Append(" things: ");
+        for (int i = 0; i < t.Count && i < 5; i++) sb.Append(i > 0 ? ", " : "").Append(t[i].Value).Append(' ').Append(t[i].Key);
+        if (t.Count > 5) sb.Append(", ...");
         return sb.ToString();
     }
 
@@ -1075,11 +909,10 @@ public static class Cmd
 
     static string NoMember(object v, string name)
     {
-        var names = new List<string>();
         var list = new List<Suggestion>();
         MembersOf(v, list);
-        foreach (Suggestion s in list) names.Add(s.text);
-        if (v is Many) names.AddRange(AllKinds());
+        var names = list.ConvertAll(s => s.text);
+        if (v is Many) names.AddRange(W.Kinds);
         string u = Unknown(name, names);
         return $"{TypeName(v)} has no '{name}'" + (u.Contains("did you mean") ? u.Substring(u.IndexOf(" (", StringComparison.Ordinal)) : "");
     }
@@ -1095,9 +928,7 @@ public static class Cmd
         return d[a.Length, b.Length];
     }
 
-    // ================= built-in list operations and functions =================
-
-    static bool s_core;
+    // ================= built-in list operations, functions, words =================
 
     public static void EnsureCore()
     {
@@ -1118,8 +949,13 @@ public static class Cmd
         });
         AddOp("reverse", "", "back to front", (e, m, a) => { var r = new Many(m); r.Reverse(); return r; });
         AddOp("sort", "(key)", "smallest first, by a key per element: sort(dist), sort(-pos.y)", (e, m, a) => Sorted(e, m, a.Length > 0 ? a[0] : null), perElement: true);
-        AddOp("min", "(key)", "the smallest; with a key, the element with the smallest: min(dist)", (e, m, a) => Extreme(e, m, a, -1), perElement: true);
-        AddOp("max", "(key)", "the largest; with a key, the element with the largest", (e, m, a) => Extreme(e, m, a, 1), perElement: true);
+        AddOp("min", "(key)", "the smallest; with a key, the element with the smallest: min(dist)", (e, m, a) => m.Count == 0 ? null : Sorted(e, m, a.Length > 0 ? a[0] : null)[0], perElement: true);
+        AddOp("max", "(key)", "the largest; with a key, the element with the largest", (e, m, a) =>
+        {
+            if (m.Count == 0) return null;
+            Many s = Sorted(e, m, a.Length > 0 ? a[0] : null);
+            return s[s.Count - 1];
+        }, perElement: true);
         AddOp("sum", "", "all added up", (e, m, a) => Sum(m));
         AddOp("mean", "", "the average", (e, m, a) => m.Count == 0 ? (object)0f : Binary("/", Sum(m), (float)m.Count));
         AddOp("where", "(cond)", "the ones where cond holds (same as .(cond))", (e, m, a) => Where(m, One(a, "where"), e), perElement: true, needsArgs: true);
@@ -1135,7 +971,7 @@ public static class Cmd
             if (a.Length == 0) throw new Error("do(...) needs something to do");
             if (e.dry) { e.Say($"do on {m.Count}"); return m; }
             for (int i = 0; i < m.Count; i++)
-                foreach (Node n in a) EachStatement(e, n, m[i], i);
+                foreach (Node n in a) Each(e, n, m[i], i, true);
             e.Say($"done on {m.Count}", Tone.Result);
             return m;
         }, perElement: true, needsArgs: true);
@@ -1143,23 +979,17 @@ public static class Cmd
         {
             if (m.Count == 0) { e.Say("nothing (empty list)", Tone.Result); return m; }
             if (e.dry) { e.Say($"print {m.Count}"); return m; }
-            for (int i = 0; i < m.Count && i < 60; i++) e.Say(Describe(m[i]) ?? Summary(m[i]), Tone.Result);
+            for (int i = 0; i < m.Count && i < 60; i++) e.Say(W.Describe(m[i]) ?? Summary(m[i]), Tone.Result);
             if (m.Count > 60) e.Say($"... and {m.Count - 60} more", Tone.Result);
             return m;
         });
         AddOp("kinds", "", "the kinds in it, with counts", (e, m, a) =>
         {
-            var counts = new Dictionary<string, int>();
-            foreach (object x in m)
-                foreach (string k in KindsOf(x))
-                    counts[k] = counts.TryGetValue(k, out int c) ? c + 1 : 1;
-            var keys = new List<string>(counts.Keys);
-            keys.Sort((x, y) => counts[y].CompareTo(counts[x]));
-            var sb = new StringBuilder();
-            foreach (string k in keys) sb.Append(sb.Length > 0 ? ", " : "").Append(k).Append(' ').Append(counts[k]);
-            e.Say(sb.Length > 0 ? sb.ToString() : "no kinds", Tone.Result);
+            List<KeyValuePair<string, int>> t = Tally(AllKindsIn(m));
             var r = new Many();
-            foreach (string k in keys) r.Add(k);
+            var sb = new StringBuilder();
+            foreach (var kv in t) { sb.Append(sb.Length > 0 ? ", " : "").Append(kv.Key).Append(' ').Append(kv.Value); r.Add(kv.Key); }
+            e.Say(sb.Length > 0 ? sb.ToString() : "no kinds", Tone.Result);
             return r;
         });
 
@@ -1170,12 +1000,12 @@ public static class Cmd
         AddFn("sphere", "(r)", "a random point within r of (0,0,0): me.pos + sphere(20)", (e, a) =>
             UnityEngine.Random.insideUnitSphere * (a.Length > 0 ? Num(a[0], "r") : 1f));
         AddFn("abs", "(x)", "size of a number, length of a vector (also |x|)", (e, a) => Map(Arg(a, 0, "abs"), Abs));
-        AddFn("sqrt", "(x)", "square root", (e, a) => Map(Arg(a, 0, "sqrt"), v => Mathf.Sqrt(Num(v, "x"))));
-        AddFn("sin", "(deg)", "sine of degrees", (e, a) => Map(Arg(a, 0, "sin"), v => Mathf.Sin(Num(v, "x") * Mathf.Deg2Rad)));
-        AddFn("cos", "(deg)", "cosine of degrees", (e, a) => Map(Arg(a, 0, "cos"), v => Mathf.Cos(Num(v, "x") * Mathf.Deg2Rad)));
-        AddFn("round", "(x)", "nearest whole number", (e, a) => Map(Arg(a, 0, "round"), v => (float)Mathf.Round(Num(v, "x"))));
-        AddFn("floor", "(x)", "whole number below", (e, a) => Map(Arg(a, 0, "floor"), v => Mathf.Floor(Num(v, "x"))));
-        AddFn("ceil", "(x)", "whole number above", (e, a) => Map(Arg(a, 0, "ceil"), v => Mathf.Ceil(Num(v, "x"))));
+        Math1("sqrt", "(x)", "square root", Mathf.Sqrt);
+        Math1("sin", "(deg)", "sine of degrees", x => Mathf.Sin(x * Mathf.Deg2Rad));
+        Math1("cos", "(deg)", "cosine of degrees", x => Mathf.Cos(x * Mathf.Deg2Rad));
+        Math1("round", "(x)", "nearest whole number", Mathf.Round);
+        Math1("floor", "(x)", "whole number below", Mathf.Floor);
+        Math1("ceil", "(x)", "whole number above", Mathf.Ceil);
         AddFn("min", "(a, b)", "the smaller", (e, a) => Binary("<", Arg(a, 0, "min"), Arg(a, 1, "min")) is bool lt && lt ? a[0] : a[1]);
         AddFn("max", "(a, b)", "the larger", (e, a) => Binary(">", Arg(a, 0, "max"), Arg(a, 1, "max")) is bool gt && gt ? a[0] : a[1]);
         AddFn("clamp", "(x, a, b)", "x kept between a and b", (e, a) => Mathf.Clamp(Num(Arg(a, 0, "clamp"), "x"), Num(Arg(a, 1, "clamp"), "a"), Num(Arg(a, 2, "clamp"), "b")));
@@ -1187,9 +1017,7 @@ public static class Cmd
         AddFn("dist", "(a, b)", "distance between two points or things", (e, a) => Vector3.Distance(Vec(Arg(a, 0, "dist")), Vec(Arg(a, 1, "dist"))));
         AddFn("print", "(x, ...)", "prints values", (e, a) =>
         {
-            var sb = new StringBuilder();
-            foreach (object v in a) sb.Append(sb.Length > 0 ? " " : "").Append(Show(v));
-            e.Say(sb.ToString(), Tone.Result);
+            e.Say(string.Join(" ", Array.ConvertAll(a, Show)), Tone.Result);
             return a.Length == 1 ? a[0] : null;
         });
         AddFn("clear", "()", "clears the log", (e, a) => { if (!e.dry) e.clear?.Invoke(); e.reported = true; return null; });
@@ -1216,18 +1044,20 @@ public static class Cmd
         });
     }
 
-    static void Help(Env e)
+    static readonly string[] HelpLines =
     {
-        e.Say("all                      everything; shrink it with dots", Tone.Result);
-        e.Say("all.redbloodcell         a kind      all.(dist < 20)  a condition per element", Tone.Result);
-        e.Say("all.mix.(index < 5)      five at random  (.random(5) .nearest(3) .first .sort(dist) .count)", Tone.Result);
-        e.Say("me.pos += me.forward*10  change a property:  =  +=  -=  *=  /=", Tone.Result);
-        e.Say("me.inventory += 50*glucose,  += dna-kill,  -= dna.kill      me.speed *= 2", Tone.Result);
-        e.Say("all.cell.kill            verbs: kill, delete;  .print lists them", Tone.Result);
-        e.Say("spawn(cell, aim, 5)      x = all.cell.nearest(3);  x.do(pos += up*10)", Tone.Result);
-        e.Say("|v| length,  aim = the point under the crosshair,  target = the thing there", Tone.Result);
-        e.Say("help(me), help(all.cell): what works on it.   Tab completes, Up/Down history, ; splits", Tone.Result);
-    }
+        "all                      everything; shrink it with dots",
+        "all.redbloodcell         a kind      all.(dist < 20)  a condition per element",
+        "all.mix.(index < 5)      five at random  (.random(5) .nearest(3) .first .sort(dist) .count)",
+        "me.pos += me.forward*10  change a property:  =  +=  -=  *=  /=",
+        "me.inventory += 2*glucose,   += dna-kill,  -= dna.kill      me.speed *= 2",
+        "all.cell.kill            verbs: kill, delete;  .print lists them",
+        "spawn(cell, aim, 5)      x = all.cell.nearest(3);  x.do(pos += up*10)",
+        "|v| length,  aim = the point under the crosshair,  target = the thing there",
+        "help(me), help(all.cell): what works on it.   Tab completes, Up/Down history, ; splits",
+    };
+
+    static void Help(Env e) { foreach (string l in HelpLines) e.Say(l, Tone.Result); }
 
     public static void AddOp(string name, string args, string help, Func<Env, Many, Node[], object> run, bool perElement = false, bool needsArgs = false) =>
         ListOps[name] = new ListOp { name = name, args = args, help = help, run = run, perElement = perElement, needsArgs = needsArgs };
@@ -1238,17 +1068,14 @@ public static class Cmd
     public static void AddWord(string name, string help, Func<Env, object> get) =>
         Words[name] = new Word { name = name, help = help, get = get };
 
-    public static object Arg(object[] a, int i, string fn)
-    {
-        if (i >= a.Length) throw new Error($"{fn}{(Fns.TryGetValue(fn, out Fn f) ? f.args : "( )")} needs {i + 1} argument{(i > 0 ? "s" : "")}");
-        return a[i];
-    }
+    // A number function, elementwise over lists.
+    static void Math1(string name, string args, string help, Func<float, float> f) =>
+        AddFn(name, args, help, (e, a) => Map(Arg(a, 0, name), v => f(Num(v, "x"))));
 
-    static Node One(Node[] a, string name)
-    {
-        if (a.Length != 1) throw new Error($"{name}( ) takes one thing");
-        return a[0];
-    }
+    public static object Arg(object[] a, int i, string fn) =>
+        i < a.Length ? a[i] : throw new Error($"{fn}{(Fns.TryGetValue(fn, out Fn f) ? f.args : "( )")} needs {i + 1} argument{(i > 0 ? "s" : "")}");
+
+    static Node One(Node[] a, string name) => a.Length == 1 ? a[0] : throw new Error($"{name}( ) takes one thing");
 
     public static Many Shuffled(Many m)
     {
@@ -1263,7 +1090,7 @@ public static class Cmd
 
     public static Many Take(Many m, int n) => new Many(m.GetRange(0, Mathf.Clamp(n, 0, m.Count)));
 
-    // Sorted by a key per element (numbers, or text); stable.
+    /// <summary>Sorted by a key per element (numbers, text, vectors by length; 'keyOf' for a computed one); stable.</summary>
     public static Many Sorted(Env e, Many m, Node key, Func<object, float> keyOf = null)
     {
         var keys = new object[m.Count];
@@ -1283,13 +1110,6 @@ public static class Cmd
         return r;
     }
 
-    static object Extreme(Env e, Many m, Node[] a, int sign)
-    {
-        if (m.Count == 0) return null;
-        Many s = Sorted(e, m, a.Length > 0 ? a[0] : null);
-        return sign < 0 ? s[0] : s[s.Count - 1];
-    }
-
     static object Sum(Many m)
     {
         if (m.Count == 0) return 0f;
@@ -1300,10 +1120,7 @@ public static class Cmd
 
     // ================= completion =================
 
-    public struct Suggestion
-    {
-        public string text, help, tail; // tail: typed after it when taken ("(" for what needs arguments)
-    }
+    public struct Suggestion { public string text, help, tail; } // tail: typed after it when taken ("(" for what needs arguments)
 
     /// <summary>Suggestions for the word at the caret (after a dot: what the value before it has; else words,
     /// variables, functions and, inside .( ), the element's properties). Returns where that word starts.</summary>
@@ -1320,9 +1137,7 @@ public static class Cmd
             while (w0 > 0 && IsWordChar(line[w0 - 1])) w0--;
             if (w0 < ws - 1 && IsHyphenPrefix(line.Substring(w0, caret - w0))) ws = w0;
         }
-        if (ws < caret && char.IsDigit(line[ws])) return ws;
-        if (InString(line, ws)) return ws;
-        string prefix = line.Substring(ws, caret - ws);
+        if (ws < caret && char.IsDigit(line[ws]) || InString(line, ws)) return ws;
 
         var e = new Env { dry = true };
         var found = new List<Suggestion>();
@@ -1333,14 +1148,12 @@ public static class Cmd
             {
                 int start = ChainStart(line, ws - 1);
                 if (start < 0 || start >= ws - 1) return ws;
-                object v = Eval(new Parser(line.Substring(start, ws - 1 - start)).Expression(), e);
-                MembersOf(v, found);
+                MembersOf(Eval(new Parser(line.Substring(start, ws - 1 - start)).Expression(), e), found);
             }
             else WordsAt(e, found);
         }
         catch (Exception) { return ws; } // half-typed: nothing to offer
-
-        Rank(found, prefix, into);
+        Rank(found, line.Substring(ws, caret - ws), into);
         return ws;
     }
 
@@ -1355,8 +1168,8 @@ public static class Cmd
         return open != '\0';
     }
 
-    // The element scopes open at 'pos' (inside .( ) or sort( ) etc.), innermost last, with the first element of
-    // each list as 'it' (what completion shows the properties of).
+    // The element scopes open at 'pos' (inside .( ) or sort( ) etc.), innermost last, with the first element of each
+    // list as 'it' (what completion shows the properties of).
     static Scope ScopeAt(string line, int pos, Env e)
     {
         var open = new List<int>();
@@ -1412,7 +1225,7 @@ public static class Cmd
                 for (; k >= 0; k--)
                 {
                     if (s[k] == ')' || s[k] == ']') depth++;
-                    else if (s[k] == '(' || s[k] == '[') { depth--; if (depth == 0) break; }
+                    else if ((s[k] == '(' || s[k] == '[') && --depth == 0) break;
                 }
                 if (k < 0) return -1;
                 i = k;
@@ -1428,34 +1241,26 @@ public static class Cmd
     /// <summary>What can follow a dot after 'v'.</summary>
     public static void MembersOf(object v, List<Suggestion> into)
     {
+        void Offer(string text, string help, string tail = null) => into.Add(new Suggestion { text = text, help = help, tail = tail });
         if (v is Space space)
         {
-            foreach (var kv in space.members) into.Add(new Suggestion { text = kv.Key, help = Summary(kv.Value) });
+            foreach (var kv in space.members) Offer(kv.Key, Summary(kv.Value));
             return;
         }
         if (v is Many m)
         {
-            var kinds = new Dictionary<string, int>();
-            foreach (object x in m)
-                foreach (string k in KindsOf(x))
-                    kinds[k] = kinds.TryGetValue(k, out int c) ? c + 1 : 1;
-            foreach (var kv in kinds) into.Add(new Suggestion { text = kv.Key, help = $"kind: {kv.Value} here" });
-            foreach (ListOp op in ListOps.Values) into.Add(new Suggestion { text = op.name, help = op.args + "  " + op.help, tail = op.needsArgs ? "(" : null });
-            foreach (Verb verb in Verbs.Values)
-                if (Any(m, verb.on)) into.Add(new Suggestion { text = verb.name, help = "verb: " + verb.help });
-            foreach (Prop p in Props)
-                if (Any(m, p.on)) into.Add(new Suggestion { text = p.name, help = "each one's " + p.help });
+            foreach (var kv in Tally(AllKindsIn(m))) Offer(kv.Key, $"kind: {kv.Value} here");
+            foreach (ListOp op in ListOps.Values) Offer(op.name, op.args + "  " + op.help, op.needsArgs ? "(" : null);
+            foreach (Verb verb in Verbs.Values) if (Any(m, verb.on)) Offer(verb.name, "verb: " + verb.help);
+            foreach (Prop p in Props) if (Any(m, p.on)) Offer(p.name, "each one's " + p.help);
             return;
         }
         if (v == null) return;
         foreach (Prop p in Props)
-            if (p.on(v)) into.Add(new Suggestion { text = p.name, help = PropHelp(p) });
-        foreach (Verb verb in Verbs.Values)
-            if (verb.on(v)) into.Add(new Suggestion { text = verb.name, help = "verb: " + verb.help });
-        if (ListOps.TryGetValue("print", out ListOp print)) into.Add(new Suggestion { text = print.name, help = print.help });
+            if (p.on(v)) Offer(p.name, p.help + (p.add != null ? "  (+= / -=)" : p.set != null ? "" : "  (read)"));
+        foreach (Verb verb in Verbs.Values) if (verb.on(v)) Offer(verb.name, "verb: " + verb.help);
+        if (ListOps.TryGetValue("print", out ListOp print)) Offer(print.name, print.help);
     }
-
-    static string PropHelp(Prop p) => p.help + (p.add != null ? "  (+= / -=)" : p.set != null ? "" : "  (read)");
 
     // Samples up to 64 elements (a property or verb on any of them is offered).
     static bool Any(Many m, Func<object, bool> on)
@@ -1468,43 +1273,40 @@ public static class Cmd
 
     static void WordsAt(Env e, List<Suggestion> into)
     {
+        void Offer(string text, string help, string tail = null) => into.Add(new Suggestion { text = text, help = help, tail = tail });
         if (e.scope != null)
         {
-            into.Add(new Suggestion { text = "index", help = "its place in the list (0 first)" });
-            into.Add(new Suggestion { text = "it", help = "the element itself" });
-            object it = e.scope.it;
-            if (it != null)
-                foreach (Prop p in Props)
-                    if (p.on(it)) into.Add(new Suggestion { text = p.name, help = "its " + p.help });
-            foreach (string k in AllKinds()) into.Add(new Suggestion { text = k, help = "is it one (true / false)" });
+            Offer("index", "its place in the list (0 first)");
+            Offer("it", "the element itself");
+            if (e.scope.it is object it)
+                foreach (Prop p in Props) if (p.on(it)) Offer(p.name, "its " + p.help);
+            foreach (string k in W.Kinds) Offer(k, "is it one (true / false)");
         }
-        foreach (var kv in Vars) into.Add(new Suggestion { text = kv.Key, help = "yours: " + Summary(kv.Value) });
-        foreach (Word w in Words.Values) into.Add(new Suggestion { text = w.name, help = w.help });
-        foreach (Fn f in Fns.Values) into.Add(new Suggestion { text = f.name, help = f.args + "  " + f.help, tail = "(" });
+        foreach (var kv in Vars) Offer(kv.Key, "yours: " + Summary(kv.Value));
+        foreach (Word w in Words.Values) Offer(w.name, w.help);
+        foreach (Fn f in Fns.Values) Offer(f.name, f.args + "  " + f.help, "(");
     }
 
-    static IEnumerable<string> Candidates(Env e)
+    static IEnumerable<string> Candidates()
     {
         foreach (string k in Vars.Keys) yield return k;
         foreach (string k in Words.Keys) yield return k;
         foreach (string k in Fns.Keys) yield return k;
-        foreach (string k in AllKinds()) yield return k;
+        foreach (string k in W.Kinds) yield return k;
     }
 
     // Starts-with first (shorter first), then contains; one of each text.
     static void Rank(List<Suggestion> found, string prefix, List<Suggestion> into)
     {
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var starts = new List<Suggestion>();
         var contains = new List<Suggestion>();
         foreach (Suggestion s in found)
         {
             if (string.IsNullOrEmpty(s.text) || !seen.Add(s.text)) continue;
-            if (prefix.Length == 0 || s.text.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) starts.Add(s);
+            if (prefix.Length == 0 || s.text.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) into.Add(s);
             else if (prefix.Length > 1 && s.text.IndexOf(prefix, StringComparison.OrdinalIgnoreCase) >= 0) contains.Add(s);
         }
-        if (prefix.Length > 0) starts.Sort((a, b) => a.text.Length != b.text.Length ? a.text.Length.CompareTo(b.text.Length) : string.CompareOrdinal(a.text, b.text));
-        into.AddRange(starts);
+        if (prefix.Length > 0) into.Sort((a, b) => a.text.Length != b.text.Length ? a.text.Length.CompareTo(b.text.Length) : string.CompareOrdinal(a.text, b.text));
         into.AddRange(contains);
         // Only the word itself, already typed out: nothing to offer.
         if (into.Count == 1 && string.Equals(into[0].text, prefix, StringComparison.OrdinalIgnoreCase) && into[0].tail == null) into.Clear();

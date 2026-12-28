@@ -34,6 +34,7 @@ Shader "Custom/FarField"
             #pragma vertex vert
             #pragma fragment frag
             #pragma target 4.5
+            #pragma multi_compile_local _ FAR_POSE_SWARM // swarm agents (AgentLook)
             #pragma multi_compile_fog
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
 
@@ -85,6 +86,7 @@ Shader "Custom/FarField"
             #pragma vertex vert
             #pragma fragment frag
             #pragma target 4.5
+            #pragma multi_compile_local _ FAR_POSE_SWARM // swarm agents (AgentLook)
             struct Varyings { float4 positionCS : SV_POSITION; nointerpolation float2 fades : TEXCOORD0; };
 
             Varyings vert(FarAttributes v)
@@ -108,6 +110,7 @@ Shader "Custom/FarField"
             #pragma vertex vert
             #pragma fragment frag
             #pragma target 4.5
+            #pragma multi_compile_local _ FAR_POSE_SWARM // swarm agents (AgentLook)
             #pragma multi_compile_fragment _ _GBUFFER_NORMALS_OCT
             #include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Packing.hlsl"
 
